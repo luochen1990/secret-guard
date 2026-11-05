@@ -1570,6 +1570,117 @@ test.describe("IM 风格 WebUI 回归 (会话折叠版)", () => {
     expect(roundsInAAgain).toBe(roundsInA);
   });
 
+  // ─── UI-13: sidebar keyed reconcile (issue #413) ─────────────────────────
+  //
+  // contracts.md UI-13: 整体指纹判定刷新时机 (语义不变), 但指纹不等时按 data-sid
+  // keyed 对账 — 未变条目 DOM 节点保持, 变化条目单条替换, 结构变化节点移动.
+  // 探针手法: 给条目打 data-ui13-probe 属性, 重建 (outerHTML/innerHTML 替换) 会
+  // 丢属性, 节点保持则属性存活.
+
+  test("UI-13: 新会话到达时既有条目 DOM 节点保持 (keyed reconcile)", async ({
+    page,
+  }) => {
+    // 建两个会话 (不同 prefix hash), 探针打在第二个上; 再建第三个 (会插到列表
+    // 头部触发顺序归位) — 断言第二个条目节点保持 (probe 存活) 且第三个正常渲染.
+    await sendChat(page, [{ role: "user", content: "ui13-keep-first" }]);
+    await sendChat(page, [{ role: "user", content: "ui13-keep-marker" }]);
+    const sidKept = await findSessionLeafByPreview(page, "ui13-keep-marker");
+    const kept = page.locator(`.session-item[data-sid="${sidKept}"]`);
+    await kept.evaluate((el) => el.setAttribute("data-ui13-probe", "kept"));
+
+    await sendChat(page, [{ role: "user", content: "ui13-newest-marker" }]);
+    await findSessionLeafByPreview(page, "ui13-newest-marker");
+
+    // 等一个兜底轮询周期 (3s) 让 reconcile 在新数据上运行 (findSession 已保证新会话
+    // 渲染, 这里补一个周期覆盖"探针打上之后又有一次 sync+reconcile"的场景).
+    await page.waitForTimeout(3500);
+
+    // 未变条目: probe 存活 = 节点未被重建 (keyed; 全量 innerHTML 会丢属性).
+    expect(await page.locator('.session-item[data-ui13-probe="kept"]').count()).toBe(1);
+    // 内容仍在 + 新会话正常渲染 (功能正确性).
+    await expect(kept).toContainText("ui13-keep-marker");
+    await expect(page.locator(".session-item", { hasText: "ui13-newest-marker" })).toHaveCount(1);
+  });
+
+  test("UI-13: 内容变化仅重建该条目, 其余保持", async ({ page }) => {
+    // 会话 A (探针) 与 B; 对 B 追加 round (record_count/preview/latest_at 变) →
+    // 仅 B 条目被替换 (B 探针消失), A 条目保持 (A 探针存活).
+    await sendChat(page, [{ role: "user", content: "ui13-stable-marker" }]);
+    const sidStable = await findSessionLeafByPreview(page, "ui13-stable-marker");
+    const stable = page.locator(`.session-item[data-sid="${sidStable}"]`);
+    await stable.evaluate((el) => el.setAttribute("data-ui13-probe", "stable"));
+
+    // B: 首轮 (建会话) + 追加轮 (累积上下文同 prefix → 同会话 record_count 递增).
+    await sendChat(page, [
+      { role: "user", content: "ui13-grow-marker" },
+      { role: "assistant", content: "r1" },
+    ]);
+    const sidGrow = await findSessionLeafByPreview(page, "ui13-grow-marker");
+    const grow = page.locator(`.session-item[data-sid="${sidGrow}"]`);
+    await grow.evaluate((el) => el.setAttribute("data-ui13-probe", "grow"));
+    // 追加第二轮 (B 的 preview/record_count/latest_at 变化 → 条目指纹不等 → 重建).
+    await sendChat(page, [
+      { role: "user", content: "ui13-grow-marker" },
+      { role: "assistant", content: "r1" },
+      { role: "user", content: "ui13-grow-second" },
+      { role: "assistant", content: "r2" },
+    ]);
+    // 等 sync 后 B 条目被更新 (rounds 计数徽章出现).
+    await expect
+      .poll(
+        async () =>
+          await page
+            .locator(`.session-item[data-sid="${sidGrow}"] .badge-count`)
+            .textContent(),
+        { timeout: 8000 }
+      )
+      .toBe("2");
+
+    // B 条目被替换 (探针消失), A 条目保持 (探针存活).
+    expect(await page.locator(`.session-item[data-sid="${sidGrow}"][data-ui13-probe]`).count()).toBe(0);
+    expect(await page.locator(`.session-item[data-sid="${sidStable}"][data-ui13-probe]`).count()).toBe(1);
+  });
+
+  test("UI-13: 主题切换 → keyed 旁路全量重建 (icon 重画)", async ({ page }) => {
+    // provider icon 颜色是条目内联样式 (无指纹覆盖), 主题切换必须走全量重建
+    // (sidebarKeyed=false 旁路) — 探针属性应消失但内容仍在.
+    await sendChat(page, [{ role: "user", content: "ui13-theme-marker" }]);
+    const sid = await findSessionLeafByPreview(page, "ui13-theme-marker");
+    const item = page.locator(`.session-item[data-sid="${sid}"]`);
+    await item.evaluate((el) => el.setAttribute("data-ui13-probe", "theme"));
+
+    await page.locator("#theme-switch button[data-theme-val='dark']").click();
+    await page.waitForTimeout(300);
+
+    // 全量重建: 探针消失 + 内容仍在 (同一会话条目重画).
+    expect(await page.locator('.session-item[data-ui13-probe="theme"]').count()).toBe(0);
+    await expect(page.locator(`.session-item[data-sid="${sid}"]`)).toContainText("ui13-theme-marker");
+    // 主题持久化在共享 context 的 localStorage — 恢复 auto, 不污染后续测试的默认主题
+    // (review m2: 防未来颜色/截图类断言环境依赖地飘).
+    await page.locator("#theme-switch button[data-theme-val='auto']").click();
+  });
+
+  test("UI-13: 语言切换 → keyed 旁路全量重建 (条目 i18n 文案跟随)", async ({ page }) => {
+    // review M1 (sidebar 版): 条目 title/徽章文案烙进 HTML, keyed 复用分支只同步
+    // class 不重绘 — 语言切换必须走全量重建 (sidebarKeyed=false 旁路), 探针消失
+    // 且 tooltip 词条换语言; 切回 en 恢复 (共享 context 的 localStorage 卫生).
+    await sendChat(page, [{ role: "user", content: "ui13-lang-marker" }]);
+    const sid = await findSessionLeafByPreview(page, "ui13-lang-marker");
+    const item = page.locator(`.session-item[data-sid="${sid}"]`);
+    await item.evaluate((el) => el.setAttribute("data-ui13-probe", "lang"));
+
+    await page.locator("#lang-switch").selectOption("zh");
+    await page.waitForTimeout(300);
+
+    // 全量重建: 探针消失 + 条目 title 词条已换中文 (烙进 HTML 的动态文案跟随).
+    expect(await page.locator('.session-item[data-ui13-probe="lang"]').count()).toBe(0);
+    const titleZh = await page.locator(`.session-item[data-sid="${sid}"]`).getAttribute("title");
+    expect(titleZh).toContain("会话");
+    expect(titleZh).not.toContain("session:");
+
+    await page.locator("#lang-switch").selectOption("en");
+  });
+
   // ─── UI-6: timeline 滚动状态机 (follow / pinned) ──────────────────────────
   //
   // AGENTS.md 前端不变量 UI-6:

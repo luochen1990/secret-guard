@@ -3605,6 +3605,8 @@
     // usage 是唯一需要数据的例外 → 置节流后重拉 (低频用户动作, 代价可接受).
     function rerenderDynamicForLang() {
       state.lastSidebarFingerprint = '';
+      sidebarKeyed = false; // 同 timeline 的 M1 教训: 条目 title/徽章文案烙进 HTML,
+      // keyed 复用分支 (条目指纹只含数据字段) 不重绘 → 残留旧语言, 必须全量重建.
       renderSidebar();
       if (state.timelineRecords.length > 0 || state.selectedSession) {
         // timeline 走**全量重建**而非 fingerprint 失效重画: keyed reconciliation
@@ -3824,6 +3826,9 @@
     // 上述状态变量已统一收敛到顶层 `state` 对象 (见文件顶部), 此处仅保留不可变常量.
     const expandedSessions = new Set();
     const sessionRounds = new Map();
+    // sidebar 是否处于 keyed 形态 (条目带 data-fp, 可走 reconcileSidebar 对账).
+    // false = 下次渲染走全量建立 (首渲染 / 空态后 / 主题旁路失效).
+    let sidebarKeyed = false;
     const TIMELINE_PAGE = 10;   // 惰性加载每页轮次数 (loadTimeline + loadOlder).
     // 注: 旧的 ROUNDS_PAGE (展开会话时一次拉取的轮次数) 已删除 — 新 sync API 的
     // expanded rounds 由后端按 session 完整返回 (session_rounds 回溯全链), 无需前端分页.
@@ -4156,6 +4161,12 @@
 
     // 渲染侧栏: 两级树 (会话头 + 展开后的轮次列表).
     // 指纹优化: 会话 id 序列 + 关键字段 + state.selectedSession + expandedSessions 一致时跳过重建.
+    // 重建粒度 (UI-13, issue #413): 指纹不等时不再整个 record-list 全量 innerHTML 替换,
+    // 而是 keyed reconcile — 按 session_id 对账, 只替换内容变化的条目, 未变条目
+    // (含事件绑定) 原样保留; 结构变化 (增删/顺序) 用节点移动归位, 不重建.
+    // 动机: 活跃流式会话期间指纹每轮都会变 (latest_at/preview/record_count),
+    // 全量替换会让 MutationObserver 类扩展 (如沉浸式翻译) 以 round 级节奏处理
+    // 整个列表子树, 主线程雪崩致页面假死; keyed 后重建面收敛到"变化的单个条目".
     function renderSidebar() {
       const listEl = document.getElementById('record-list');
       updateFilterCounts();
@@ -4163,42 +4174,64 @@
       const list = filteredSessions();
       if (list.length === 0) {
         state.lastSidebarFingerprint = '';
+        sidebarKeyed = false; // 空态占位符不是 keyed 形态, 下次必须全量建立.
         listEl.innerHTML = sidebarEmptyHtml();
         return;
       }
-      // 指纹: session_id + record_count + preview + status + state.selectedSession + expandedSessions.
+      // 指纹: 会话 id 序列 + 每条目的条目级指纹 + state.selectedSession + expandedSessions.
+      // 会话字段部分复用 sidebarItemFingerprint (字段清单 SSOT, 两处手写会漂移).
       // rounds 占位符的覆盖不依赖此指纹: sync() 在 renderSidebar (可能短路) 之后, 对每个
       // rounds 缓存有变化的 sid 显式调 renderRounds(sid), 直接替换 .round-list 内容.
       const expandedKey = [...expandedSessions].sort().join(',');
       const fingerprint = state.filterMode + '|' + state.selectedSession + '|' + state.selectedRound + '|' + expandedKey + '|' + list.map(s =>
-        `${s.session_id}:${s.record_count}:${s.latest_resp_status}:${s.latest_error || ''}:${(s.redactions||[]).length}:${s.preview || ''}:${s.model || ''}:${s.latest_at}`
+        `${s.session_id}:${sidebarItemFingerprint(s)}`
       ).join(',');
       if (fingerprint === state.lastSidebarFingerprint) return;
       state.lastSidebarFingerprint = fingerprint;
 
-      listEl.innerHTML = list.map(s => {
-        const { proto, id: pid } = parsePath(s.path);
-        const iconHtml = providerIcon(pid, proto);
-        const preview = s.preview || s.path || t('sidebar.noPreview');
-        const status = escapeHtml(sessionStatusText(s));
-        const statusCls = sessionStatusClass(s);
-        const hitN = (s.redactions || []).length;
-        const hitBadge = hitN > 0 ? `<span class="badge-hit" title="${escapeHtml(t('sidebar.redactionHits', { n: hitN }))}">${hitN}</span>` : '';
-        const countBadge = s.record_count > 1 ? `<span class="badge-count" title="${escapeHtml(t('sidebar.roundsCount', { n: s.record_count }))}">${s.record_count}</span>` : '';
-        const isExpanded = expandedSessions.has(s.session_id);
-        const isActive = s.session_id === state.selectedSession;
-        const line2Model = s.model || s.session_id.slice(0, 8);
-        const line2 = `${escapeHtml(formatTime(s.latest_at))} · ${escapeHtml(line2Model)}`;
-        const title = [
-          t('sidebar.tip.session', { id: s.session_id }),
-          t('sidebar.tip.rounds', { n: s.record_count }),
-          t('sidebar.tip.model', { m: s.model || t('common.unknown') }),
-          t('sidebar.tip.status', { s: sessionStatusText(s) }),
-          t('sidebar.tip.latest', { t: formatTime(s.latest_at) }),
-          t('sidebar.tip.started', { t: formatTime(s.created_at) }),
-          s.usage_total ? t('sidebar.tip.tokens', { in: s.usage_total.input, out: s.usage_total.output, cr: s.usage_total.cache_read, cw: s.usage_total.cache_write }) : '',
-        ].filter(Boolean).join('\n');
-        return `
+      if (!sidebarKeyed) {
+        // 全量建立 (首渲染 / 空态后 / 主题与语言切换旁路失效): 建立 keyed 形态基础.
+        listEl.innerHTML = list.map(sidebarPairHtml).join('');
+        stampSidebarFingerprints(listEl, list);
+        bindSessionItems(listEl);
+        sidebarKeyed = true;
+        // 全量路径 innerHTML 清空了 round-list, 需重填已展开会话的轮次列表.
+        // reconcile 路径不动 round-list 内容 (替换只重建 .session-item), rounds
+        // 的更新由 sync() 对 roundsChanged 集合显式调 renderRounds 覆盖 — 无需
+        // 在此重填, 避免流式期间对未变化的展开会话无谓重写整个 rounds 子树.
+        for (const sid of expandedSessions) {
+          renderRounds(sid);
+        }
+      } else {
+        reconcileSidebar(listEl, list);
+      }
+    }
+
+    // 单个会话的 sidebar 条目对 (.session-item + .round-list) HTML.
+    // 全量建立与 keyed 单条替换共用 (SSOT — 字段渲染只此一处).
+    function sidebarPairHtml(s) {
+      const { proto, id: pid } = parsePath(s.path);
+      const iconHtml = providerIcon(pid, proto);
+      const preview = s.preview || s.path || t('sidebar.noPreview');
+      const status = escapeHtml(sessionStatusText(s));
+      const statusCls = sessionStatusClass(s);
+      const hitN = (s.redactions || []).length;
+      const hitBadge = hitN > 0 ? `<span class="badge-hit" title="${escapeHtml(t('sidebar.redactionHits', { n: hitN }))}">${hitN}</span>` : '';
+      const countBadge = s.record_count > 1 ? `<span class="badge-count" title="${escapeHtml(t('sidebar.roundsCount', { n: s.record_count }))}">${s.record_count}</span>` : '';
+      const isExpanded = expandedSessions.has(s.session_id);
+      const isActive = s.session_id === state.selectedSession;
+      const line2Model = s.model || s.session_id.slice(0, 8);
+      const line2 = `${escapeHtml(formatTime(s.latest_at))} · ${escapeHtml(line2Model)}`;
+      const title = [
+        t('sidebar.tip.session', { id: s.session_id }),
+        t('sidebar.tip.rounds', { n: s.record_count }),
+        t('sidebar.tip.model', { m: s.model || t('common.unknown') }),
+        t('sidebar.tip.status', { s: sessionStatusText(s) }),
+        t('sidebar.tip.latest', { t: formatTime(s.latest_at) }),
+        t('sidebar.tip.started', { t: formatTime(s.created_at) }),
+        s.usage_total ? t('sidebar.tip.tokens', { in: s.usage_total.input, out: s.usage_total.output, cr: s.usage_total.cache_read, cw: s.usage_total.cache_write }) : '',
+      ].filter(Boolean).join('\n');
+      return `
           <div class="session-item ${isActive ? 'active' : ''} ${isExpanded ? 'expanded' : ''}" data-sid="${escapeHtml(s.session_id)}" title="${escapeHtml(title)}">
             <span class="ri-icon">${iconHtml}<span class="caret"></span></span>
             <span class="ri-line1" title="${escapeHtml(preview)}">${escapeHtml(preview)}</span>
@@ -4212,15 +4245,113 @@
           </div>
           <div class="round-list ${isExpanded ? 'expanded' : ''}" data-sid="${escapeHtml(s.session_id)}"></div>
         `;
-      }).join('');
-      // 绑定会话头点击.
-      listEl.querySelectorAll('.session-item').forEach(node => {
+    }
+
+    // 条目级指纹: 决定单个条目是否需要重建 — 覆盖 sidebarPairHtml 消费的全部
+    // server 数据字段 (整体指纹经 session_id 前缀拼接复用本函数, 字段清单 SSOT).
+    // 纯客户端态 (active/expanded) 不进指纹: 两者变化时必有整体指纹变化
+    // (selectedSession/expandedKey), 走 class 同步路径零重建 (替换路径的模板按
+    // 当下客户端态拼 class, 同步路径 classList.toggle 对齐)。
+    function sidebarItemFingerprint(s) {
+      return `${s.path}:${s.record_count}:${s.latest_resp_status}:${s.latest_error || ''}:${(s.redactions || []).length}:${s.preview || ''}:${s.model || ''}:${s.latest_at}:${s.created_at}:${s.usage_total ? `${s.usage_total.input}/${s.usage_total.output}/${s.usage_total.cache_read}/${s.usage_total.cache_write}` : ''}`;
+    }
+
+    // 给容器内全部条目打上条目级指纹 (keyed 对账基线). 全量建立路径使用.
+    function stampSidebarFingerprints(listEl, list) {
+      const bySid = new Map(list.map(s => [s.session_id, s]));
+      for (const item of listEl.querySelectorAll('.session-item')) {
+        const s = bySid.get(item.dataset.sid);
+        if (s) item.dataset.fp = sidebarItemFingerprint(s);
+      }
+    }
+
+    // keyed reconcile (UI-13): 期望序列 (后端 latest_at 倒序) vs 现有 DOM 对账.
+    //   - 消失的 sid → 移除节点对
+    //   - 新 sid → 按序创建节点对 (绑定事件)
+    //   - 条目指纹变化 → 替换该 .session-item (单条重建 + 重绑), .round-list 仅同步
+    //     expanded class (内容归 renderRounds 管)
+    //   - 顺序变化 → insertBefore 移动既有节点对 (不重建, MO 语义为廉价移动)
+    function reconcileSidebar(listEl, list) {
+      // 1. 收集现有节点对.
+      const existing = new Map();
+      for (const item of listEl.querySelectorAll('.session-item')) {
+        const round = item.nextElementSibling;
+        if (round && round.classList.contains('round-list')) {
+          existing.set(item.dataset.sid, { item, round });
+        }
+      }
+      // 2. 移除消失的会话.
+      const wanted = new Set(list.map(s => s.session_id));
+      for (const [sid, entry] of existing) {
+        if (!wanted.has(sid)) {
+          entry.item.remove();
+          entry.round.remove();
+          existing.delete(sid);
+        }
+      }
+      // 3. 逐条目: 内容对账 (替换/同步) + 结构归位.
+      //    位置不变量: 条目对的 .session-item 的 previousElementSibling 必须是前一个
+      //    期望条目的 .round-list (首条目为 null)。以此判定"是否已在正确位置" —
+      //    不维护游标指针: 替换路径 (replaceWith) 会把游标指向的旧节点移出 DOM,
+      //    后续 insertBefore 的 ref 即失效 (NotFoundError, issue #413 首版教训)。
+      //    元素序保证正确即可, 元素间穿插的空白文本节点无害。
+      let prevRound = null; // 上一个已归位条目的 .round-list (null = 列表头).
+      const keep = new Set(); // 本次期望保留的元素 (item/round), 之外的元素残留移除.
+      for (const s of list) {
+        let entry = existing.get(s.session_id);
+        const fp = sidebarItemFingerprint(s);
+        if (entry && entry.item.dataset.fp !== fp) {
+          // 内容变化: 原位替换 .session-item (replaceWith 继承位置, 下方归位判定
+          // 用 previousElementSibling 故位置语义不破坏); .round-list 节点保留.
+          const tmp = document.createElement('div');
+          tmp.innerHTML = sidebarPairHtml(s);
+          const newItem = tmp.firstElementChild;
+          newItem.dataset.fp = fp;
+          entry.item.replaceWith(newItem);
+          bindSessionItems(newItem);
+          entry.item = newItem;
+          entry.round.className = `round-list ${expandedSessions.has(s.session_id) ? 'expanded' : ''}`;
+        } else if (entry) {
+          // 内容未变: 仅同步客户端态 class (active/expanded).
+          entry.item.classList.toggle('active', s.session_id === state.selectedSession);
+          const isExpanded = expandedSessions.has(s.session_id);
+          entry.item.classList.toggle('expanded', isExpanded);
+          entry.round.classList.toggle('expanded', isExpanded);
+        } else {
+          // 新会话: 创建节点对 (未挂载, 由下方归位插入).
+          const tmp = document.createElement('div');
+          tmp.innerHTML = sidebarPairHtml(s);
+          const newItem = tmp.firstElementChild;
+          const newRound = tmp.lastElementChild;
+          newItem.dataset.fp = fp;
+          bindSessionItems(newItem);
+          entry = { item: newItem, round: newRound };
+          existing.set(s.session_id, entry);
+        }
+        // 归位: 未挂载或位置不符则移动节点对 (insertBefore 到 prevRound 之后或容器元素序头部).
+        if (entry.item.parentNode !== listEl || entry.item.previousElementSibling !== prevRound) {
+          const ref = prevRound ? prevRound.nextSibling : listEl.firstElementChild;
+          listEl.insertBefore(entry.item, ref ?? null);
+          listEl.insertBefore(entry.round, entry.item.nextSibling);
+        }
+        prevRound = entry.round;
+        keep.add(entry.item);
+        keep.add(entry.round);
+      }
+      // 4. 防御: 移除期望序列之外的元素残留 (如上一形态遗留; 空白文本节点无害保留).
+      for (const child of Array.from(listEl.children)) {
+        if (!keep.has(child)) child.remove();
+      }
+    }
+
+    // 绑定会话头点击: 全量容器或单个条目 (root: 容器或 .session-item 元素本身).
+    function bindSessionItems(root) {
+      (root.classList.contains('session-item')
+        ? [root]
+        : root.querySelectorAll('.session-item')
+      ).forEach(node => {
         node.addEventListener('click', () => toggleSession(node.dataset.sid));
       });
-      // 异步填充已展开会话的轮次列表 (从 sessionRounds 缓存).
-      for (const sid of expandedSessions) {
-        renderRounds(sid);
-      }
     }
 
     // 注: 旧的 isUserRound() + toolNameOfRound() 已删除. 后端在 push 时预计算
@@ -9560,6 +9691,8 @@
       window.__onThemeChange = () => {
         syncActive();
         state.lastSidebarFingerprint = '';
+        sidebarKeyed = false; // provider icon 颜色在条目内联样式, keyed 对账按
+        // data-fp 短路会跳过未变条目 → 必须整体重建 (见 UI-13 已知边界).
         renderSidebar();
       };
     })();

@@ -260,7 +260,7 @@ rationale 是不对称性: 可用性损失可重试恢复, 机密性损失不可
 2026-09 起默认全部安全侧) 是本原则的配置面; 完整陈述与 property 见
 `docs/design/contracts.md` **SEC-10**.
 
-## 前端不变量 (UI Invariants) → UI-1..UI-12 契约
+## 前端不变量 (UI Invariants) → UI-1..UI-13 契约
 
 > 以下条目是**跨 web/dag/index.html 的强不变量**, 任何渲染优化或内存重构不得违反.
 >
@@ -270,6 +270,7 @@ rationale 是不对称性: 可用性损失可重试恢复, 机密性损失不可
 > UI-10 (Detect 协议探测非阻塞 — 手动填写永远是逃生口, 2026-10-18 用户裁决) 无历史 I* 前身, 直接以 UI-10 落在 contracts.md.
 > UI-11 (端点发现 origin 先行 — 协议作为被发现的面, #332; 2026-10-19 融合后终态 = 检测台吸收独立面板) 直接以 UI-11 落在 contracts.md.
 > UI-12 (会话搜索 — 服务端扫描 + Block 级 memoize, cap/预算双红线, #317) 无历史 I* 前身, 直接以 UI-12 落在 contracts.md.
+> UI-13 (sidebar keyed reconcile — 整体指纹定刷新时机, 条目级对账定重建粒度, 归位以 previousElementSibling 为位置不变量, issue #413) 无历史 I* 前身, 直接以 UI-13 落在 contracts.md.
 ### I1 — 气泡数 == req_delta messages 长度
 
 会话详情页 (timeline) 渲染的 Bubble 数量, 必须等于该 Node 的 req_delta messages
@@ -513,7 +514,7 @@ PR 加跑 `just check-webui` — #355 起 P0 含 path-filtered WebUI 门禁, 本
 | 单元 (纯函数) | `#[test]` | `provider::tests::protocol_short_roundtrip` |
 | Property-based | `proptest` | `redact::tests::prop_round_trip_identity` |
 | 集成 (端到端) | `mockito` + `axum::serve` | `tests/integration.rs::forwards_streaming_sse` |
-| WebUI 回归 | Playwright (TypeScript) | `tests/webui/im-ui.spec.ts` (守卫前端不变量 UI-1..UI-12) |
+| WebUI 回归 | Playwright (TypeScript) | `tests/webui/im-ui.spec.ts` (守卫前端不变量 UI-1..UI-13) |
 | 性能基线 | criterion | `benches/redact.rs` (redact_ir / StreamingRestorer 3 场景) |
 | 覆盖率 | cargo-llvm-cov (LLVM source-based) | `just coverage-html` |
 

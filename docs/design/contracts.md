@@ -1546,6 +1546,23 @@ DAG 定位 (会话, 轮次), 前端零全文索引. 性能是 issue #317 的显�
 - `prop_search_hit_jump_highlight` (前端): 搜索框输入 (大小写不敏感) → 结果面板只含命中会话 (无关会话不出现, snippet 含原文); 点击命中 → sidebar active 切到目标会话 + 目标轮 `.tl-round.selected` 持续高亮 + 面板关闭. 🔁→`搜索框存在 + 输入过滤出命中会话 (不含无关会话)` + `点击命中 → 跳转该会话 timeline + 目标轮 .selected 高亮` (`tests/webui/im-ui.spec.ts`)
 - `prop_search_truncated_hint_rendered` (前端): truncated 响应 → 面板渲染 "Showing first {n} matches" hint (route 拦截假响应钉住渲染契约; cap/预算的后端红线见上). 🔁→`truncated 标志 → '仅显示前 N 条' 提示 (route 拦截假响应)` (`tests/webui/im-ui.spec.ts`)
 
+### UI-13 sidebar keyed reconcile — 元素重建最小化 (issue #413)
+
+**陈述**: sidebar 渲染分两级决策. 第一级**整体指纹** (与既有行为相同: 会话 id 序列 + 关键字段 + selected/expanded/filterMode) 决定"要不要动 DOM" — 指纹相等直接短路, 语义与刷新时机**零变化**. 第二级决定"动多少": 指纹不等时不再整个 `#record-list` 全量 `innerHTML` 替换, 而是 keyed reconcile — 按 `data-sid` 对账期望序列 (后端 latest_at 倒序):
+
+- **未变条目** (条目级指纹 `data-fp`: path / record_count / latest_resp_status / latest_error / redactions.length / preview / model / latest_at / created_at / usage_total — 覆盖 sidebarPairHtml 消费的全部 server 数据字段, 客户端态不进; 整体指纹的会话字段部分复用本函数, 字段清单 SSOT) → DOM 节点与事件绑定**原样保留**, 仅 `classList.toggle` 同步 active/expanded 客户端态 (展开/折叠零重建)
+- **内容变化条目** → 只替换该 `.session-item` 单节点 (`.round-list` 兄弟节点保留, 内容归 renderRounds 管)
+- **结构变化** (会话增删/顺序) → 新建/移除/`insertBefore` 移动节点对, 不重建. **归位判定不变量**: 条目 `.session-item` 的 `previousElementSibling` 必须等于前一个期望条目的 `.round-list` (首条目为 null) — 严禁以游标指针 (cursor = 上一个条目的 nextSibling) 做 ref: 替换路径 `replaceWith` 会把游标指向的旧节点移出 DOM, 失效 ref 传入 `insertBefore` 抛 `NotFoundError` 且中断调用链 (async 函数 reject 静默, issue #413 首版实测教训).
+- **全量重建路径** (首渲染 / 空态恢复 / 主题切换旁路 `__onThemeChange` / 语言切换旁路 `rerenderDynamicForLang` — 后两者置 keyed=false): 重建 keyed 形态基础. 旁路原因: provider icon 颜色是条目内联样式、条目 title/徽章文案烙进 HTML, 均为纯客户端态无指纹覆盖, 切换时必须整体重画 (既有语义保留; timeline 侧同型先例见其语言切换注释). 全量路径重填所有展开会话的 rounds; reconcile 路径不动 rounds 子树 — 其更新由 sync() 对 `roundsChanged` 集合显式调 renderRounds 覆盖 (展开会话的 rounds 重建面以"rounds 内容真变了"为准, 与条目粒度对齐).
+
+动机 (issue #413): 活跃流式会话期间整体指纹每轮都会变 (latest_at/preview/record_count), 全量替换使 MutationObserver 类扩展 (如沉浸式翻译) 以 round 级节奏处理整个列表子树, 主线程雪崩致页面假死; keyed 后重建面收敛到"变化的单个条目" (~两个数量级削减). 事件监听语义: 未变条目的 handler 不重绑 (旧节点保持), 替换/新建条目即时绑定.
+
+**Properties**:
+- `prop_sidebar_unchanged_items_not_rebuilt`: 新会话到达 (插到列表头部) 后, 既有未变会话的 `.session-item` DOM 节点保持 (探针 attribute 存活 = 未被重建), 新会话条目正常渲染. 🔁→`UI-13: 新会话到达时既有条目 DOM 节点保持 (keyed reconcile)` (`tests/webui/im-ui.spec.ts`)
+- `prop_sidebar_changed_item_rebuilt_in_place`: 会话内容变化 (新 round → record_count/preview/latest_at 变) → 仅该条目被替换 (探针消失), 其余条目保持. 🔁→`UI-13: 内容变化仅重建该条目, 其余保持` (`tests/webui/im-ui.spec.ts`)
+- `prop_sidebar_theme_switch_full_rebuild`: 主题切换 → keyed 旁路触发全量重建 (探针属性消失但内容仍在, provider icon 以新主题重画). 🔁→`UI-13: 主题切换 → keyed 旁路全量重建 (icon 重画)` (`tests/webui/im-ui.spec.ts`)
+- `prop_sidebar_lang_switch_full_rebuild`: 语言切换 → keyed 旁路全量重建, 条目烙进 HTML 的动态文案 (title 词条) 跟随新语言 (复用分支残留旧语言 = 回归, review M1). 🔁→`UI-13: 语言切换 → keyed 旁路全量重建 (条目 i18n 文案跟随)` (`tests/webui/im-ui.spec.ts`)
+
 ---
 
 ## 11. USAGE: 模型用量统计
