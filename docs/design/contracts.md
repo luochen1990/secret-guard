@@ -64,7 +64,7 @@
 | 段前缀 | 域 | 现有编号 → 新编号 | 原位置 |
 |---|---|---|---|
 | `FWD-*` | 转发忠实性 (域 A) | codec INV-1/2/5 → FWD-1/2/5; proxy DoD → FWD-4/6 | `src/proxy/mod.rs` 头部 + `src/codec/AGENTS.md` |
-| `RED-*` | Redact/Restore (域 A) | C1→RED-1, C2→RED-2, C3→RED-3, C4→RED-4, C5→RED-5, C6→RED-6, C7→RED-7, C8→RED-8, RED-9 (新增, #305 批1), RED-10 (新增, #305 批2) | `src/redact.rs` + `src/mock.rs` 头部 |
+| `RED-*` | Redact/Restore (域 A) | C1→RED-1, C2→RED-2, C3→RED-3, C4→RED-4, C5→RED-5, C6→RED-6, C7→RED-7, C8→RED-8, RED-9 (新增, #305 批1), RED-10 (新增, #305 批2) | `src/redact.rs` + `src/mock/` 模块头部 |
 | `STR-*` | 流式 SSE (域 A) | codec INV-4 → STR-5 | `src/codec/stream/` (目录, 拆分见 `src/codec/AGENTS.md`) |
 | `CDAG-*` | Conversation DAG (域 B) | INV-1→CDAG-1, INV-2→CDAG-2, INV-3→CDAG-3, INV-4→CDAG-4, INV-5→CDAG-5 | `src/dag/mod.rs` 头部 + `docs/design/conversation-dag.md` |
 | `DTO-*` | WebUI DTO 派生 (域 B) | (新增) | `src/web/AGENTS.md` + `src/record.rs` 头部 |
@@ -481,7 +481,7 @@ lint 按 while-read 整串字面校验, glob 字符 `* ? [` 亦安全).
 **Properties**:
 - `prop_mock_non_empty`: 对任意 (secret, strategy), 生成的 mock 非空. ✅
 - `prop_mock_matches_gen_spec_charset`: mock 字符全部来自 gen_spec.charset ∪ gen_spec.prefix. ✅
-- `prop_mock_length_in_range`: mock 长度 ∈ gen_spec.length_range. ✅ (长度含 prefix — 与 mock.rs `body_length_range` 归一化语义一致)
+- `prop_mock_length_in_range`: mock 长度 ∈ gen_spec.length_range. ✅ (长度含 prefix — 与 mock::spec `body_length_range` 归一化语义一致)
 
 ### RED-2 上下文唯一性 (in-context uniqueness)
 
@@ -524,10 +524,10 @@ lint 按 while-read 整串字面校验, glob 字符 `* ? [` 亦安全).
 
 > **公开格式子串豁免 (2026-10, category-aware shape 精确化; #410 扩展 Email)**:
 > SecretShape 的公开结构段 — PublicPrefixed 的白名单前缀 (sk-/ghp_/AKIA...,
-> `src/mock.rs` 的 `PUBLIC_KEY_PREFIXES`) / Pem 的 BEGIN/END 边界行 / Email 的
-> `@domain` 白名单域名段 (`src/mock.rs` 的 `EMAIL_DOMAINS`) — 是 real 中**信息量
+> `src/mock/shape.rs` 的 `PUBLIC_KEY_PREFIXES`) / Pem 的 BEGIN/END 边界行 / Email 的
+> `@domain` 白名单域名段 (`src/mock/shape.rs` 的 `EMAIL_DOMAINS`) — 是 real 中**信息量
 > 为零的公开格式串** (业界约定, 非 secret 内容), mock 复用它们不泄露任何 secret
-> 信息. C5 检查 (`src/mock.rs` 的 `c5_violated`) 在窗口比较前剥离 mock 的公开段
+> 信息. C5 检查 (`src/mock/candidate.rs` 的 `c5_violated`) 在窗口比较前剥离 mock 的公开段
 > (Email 剥离 `@domain` 后缀, 仅查 local 段), 随机部分照常做 ≥k 子串窗口检查
 > (Auto 模式重试链语义不变). 豁免只覆盖公开段本身: 随机部分撞上 real 任意 ≥k 窗口
 > 仍算违反. **手动配置的 Email domain 必须 ∈ 白名单** (`GenSpec::validate` 强制,
@@ -538,15 +538,15 @@ lint 按 while-read 整串字面校验, glob 字符 `* ? [` 亦安全).
 > 时骨架 literal 段自身是 real 的违规窗口 — 每个候选恒 C5 violated, 重试链
 > (C5_INTERNAL_RETRIES) 耗尽后按 safety-bound 语义返回最后候选 (mock 与 real
 > 共享该分隔符链 — 骨架保持本就是 Phone shape 的设计目的, 泄露面为零信息格式串);
-> 行为可接受, 代价是白跑一轮重试链 (mock.rs `c5_violated` 头注释的既有登记).
+> 行为可接受, 代价是白跑一轮重试链 (mock::candidate `c5_violated` 头注释的既有登记).
 
 **Properties**:
-- `prop_no_real_substring_ascii`: 对任意 ASCII secret, mock 不含其 ≥ k(L) 子串. 🔁→`prop_no_real_substring` (`src/redact.rs`) + `prop_c5_gen_candidate_auto_body_no_real_substring` (`src/mock.rs`)
+- `prop_no_real_substring_ascii`: 对任意 ASCII secret, mock 不含其 ≥ k(L) 子串. 🔁→`prop_no_real_substring` (`src/redact.rs`) + `prop_c5_gen_candidate_auto_body_no_real_substring` (`src/mock/candidate.rs`)
 - `prop_no_real_substring_multibyte`: 对任意 UTF-8 secret (中文/emoji), 同上, char-level 而非 byte-level. ✅
 - `prop_c5_auto_mode_deterministic`: Auto 模式下, 内部重试链 (C5_INTERNAL_RETRIES=10000) 使失败概率 ~(1e-5)^10000 ≈ 0, 实质等价于确定性契约. ✅
-- `prop_c5_fixed_mode_validated_on_upsert`: Fixed 模式 / 用户 prefix 在 `validate_against_real` (upsert 时) 校验, 不合格的 secret 拒绝入库. 🔁→`mock_strategy_validate_against_real_rejects_fixed_equals_real` 等 mock.rs validate 组 (upsert 链路经 `SecretEntry::validate_and_resolve` 调用)
+- `prop_c5_fixed_mode_validated_on_upsert`: Fixed 模式 / 用户 prefix 在 `validate_against_real` (upsert 时) 校验, 不合格的 secret 拒绝入库. 🔁→`mock_strategy_validate_against_real_rejects_fixed_equals_real` 等 mock::mod validate 组 (upsert 链路经 `SecretEntry::validate_and_resolve` 调用)
 - `prop_secret_with_mock_prefix_rejected`: secret value 含 `global_mock_prefix` 时被 `validate_value` 拒绝 (前缀非空时生效). 🔁→`validate_value_rejects_short_pua_and_mock_prefix` (`src/secrets.rs`) + `validate_value_rejects_mock_prefix` (`tests/integration.rs`)
-- `prop_category_shape_mock_equal_length` (2026-10, category-aware shape; #410 扩展: category 值域 9 (含 Email/Phone/Username), kind 定向构造 7 (含 email/phone/username 形态) — 等长 + shape-aware C5 对新形状同样成立): 对任意 (category, real) 含定向构造的 PEM/JWT/公开前缀/email/phone/username 形态, Auto infer + `gen_candidate` 的 mock 总字符数 == real 总字符数 (等长不变量 — wire 字节量无扰动), 且 shape-aware C5 (公开段豁免后随机部分无 ≥k 子串) 成立. ✅ `src/mock.rs` (+ shape 单元组: `pem_mock_is_structured_and_equal_length` / `pem_mock_c5_exemption_covers_boundary_lines_only` / `jwt_mock_is_three_segment_and_equal_length` / `public_prefixed_mock_keeps_prefix_and_equal_length` / `email_mock_is_structured_and_equal_length` / `email_mock_c5_exemption_covers_domain_only` / `phone_mock_preserves_skeleton_and_equal_length` / `username_mock_is_name_like_and_equal_length` / `shape_infer_email_not_gated_by_category` / `shape_infer_space_fallbacks_to_plain` / `validate_email_domain_must_be_whitelisted_and_single_point` / `validate_phone_skeleton_and_digits_only_charset` / `validate_username_accepts_range_lengths` / `username_mock_manual_range_length_within_bounds` / `secret_category_all_covers_email_phone_username`; RED-6 交叉: `pem_secret_structured_mock_round_trip` `src/redact.rs`)
+- `prop_category_shape_mock_equal_length` (2026-10, category-aware shape; #410 扩展: category 值域 9 (含 Email/Phone/Username), kind 定向构造 7 (含 email/phone/username 形态) — 等长 + shape-aware C5 对新形状同样成立): 对任意 (category, real) 含定向构造的 PEM/JWT/公开前缀/email/phone/username 形态, Auto infer + `gen_candidate` 的 mock 总字符数 == real 总字符数 (等长不变量 — wire 字节量无扰动), 且 shape-aware C5 (公开段豁免后随机部分无 ≥k 子串) 成立. ✅ `src/mock/candidate.rs` (+ shape 单元组 (跨 `src/mock/{candidate,shape,spec}.rs`): `pem_mock_is_structured_and_equal_length` / `pem_mock_c5_exemption_covers_boundary_lines_only` / `jwt_mock_is_three_segment_and_equal_length` / `public_prefixed_mock_keeps_prefix_and_equal_length` / `email_mock_is_structured_and_equal_length` / `email_mock_c5_exemption_covers_domain_only` / `phone_mock_preserves_skeleton_and_equal_length` / `username_mock_is_name_like_and_equal_length` / `shape_infer_email_not_gated_by_category` / `shape_infer_space_fallbacks_to_plain` / `validate_email_domain_must_be_whitelisted_and_single_point` / `validate_phone_skeleton_and_digits_only_charset` / `validate_username_accepts_range_lengths` / `username_mock_manual_range_length_within_bounds` / `secret_category_all_covers_email_phone_username`; RED-6 交叉: `pem_secret_structured_mock_round_trip` `src/redact.rs`)
 
 ### RED-6 可逆性 (round-trip identity, 非流式)
 
