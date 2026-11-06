@@ -1792,7 +1792,7 @@ fn entry(value: &str) -> SecretEntry {
         name: None,
         // category = Other: redact 层 property 的 C5 断言 (assert_no_c5_substring)
         // 是无豁免口径, 与 ApiKey 的公开前缀豁免 (RED-5 精确化) 冲突 — 域收窄
-        // Plain 保持断言语义; 豁免路径由 mock.rs shape 专项测试覆盖.
+        // Plain 保持断言语义; 豁免路径由 src/mock/candidate.rs shape 专项测试覆盖.
         category: SecretCategory::Other,
         value: value.into(),
         value_file: None,
@@ -3682,7 +3682,7 @@ mod tests {
     ///     167, 不增加 C5 行为覆盖维度, 徒增 proptest case 预算). reviewer 数学验证:
     ///     62^67 ≈ 10^-120, L=200 时 retry chain 实际永远 retry=0, 无 noise 风险.
     ///   - 不生成与 global_mock_prefix 直接重叠的 secret: 生产路径必经
-    ///     `validate_against_real` 拦截, 该路径由 mock.rs 单元测试覆盖, 不在端到端
+    ///     `validate_against_real` 拦截, 该路径由 src/mock/mod.rs 单元测试覆盖, 不在端到端
     ///     redact_ir property 范围内. unicode 混合已能覆盖 mock-charset 内含 real
     ///     字符的相似性场景.
     fn arb_secret_for_c5() -> BoxedStrategy<String> {
@@ -3957,7 +3957,7 @@ mod tests {
 
         /// 守卫 RED-5: mock 不含 real_secret 的 ≥k(L) 字符子串 (实质确定性, contracts.md §2).
         /// C5 契约与重试链的设计论据见
-        /// `mock.rs` 模块头部 "C5" 段落 (SSOT).
+        /// `src/mock/mod.rs` 模块头部 "C5" 段落 (SSOT).
         #[test]
         fn prop_no_real_substring(
             secret in "[A-Za-z0-9]{4,32}"
@@ -4462,7 +4462,7 @@ mod tests {
         /// secret 维度覆盖 ASCII alphanumeric / JSON 元字符 / CJK+emoji 混合 / 长 secret,
         /// 不再仅是历史 `"[A-Za-z0-9]{4,32}"` 的窄覆盖.
         ///
-        /// C5 契约细节 (阈值公式 / 重试链 / 历史边界) 见 `mock.rs` 模块头部 "C5" 段落 (SSOT).
+        /// C5 契约细节 (阈值公式 / 重试链 / 历史边界) 见 `src/mock/mod.rs` 模块头部 "C5" 段落 (SSOT).
         #[test]
         fn prop_c5_redact_mock_no_real_substring_end_to_end(
             secret in arb_secret_for_c5(),

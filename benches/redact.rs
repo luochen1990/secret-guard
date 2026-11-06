@@ -31,7 +31,7 @@
 //! # 为什么手动构造 RedactionMap 而非调用真实 mock 生成
 //!
 //! 生产路径 [`redact::redact_ir`] 内部调用 [`mock::gen_candidate`] 做带 C5 重试链的
-//! mock 探测 (内部 10000 次重试上界, 见 `src/mock.rs` 头部 C5 段落). 这部分逻辑:
+//! mock 探测 (内部 10000 次重试上界, 见 `src/mock/mod.rs` 头部 C5 段落). 这部分逻辑:
 //! 1. 自身有开销 (会污染 `redact_ir` 的纯扫描开销测量);
 //! 2. 与 redact 扫描算法解耦 (本 bench 关注的优化目标是扫描算法, 不是 mock 生成);
 //! 3. 高度依赖 seed / IR 内容 (每次 benchmark 重跑数据可能漂移, 影响基线稳定性).
