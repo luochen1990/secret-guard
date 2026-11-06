@@ -52,10 +52,19 @@ pub async fn list_providers(State(state): State<AppState>) -> impl IntoResponse 
         .map(|p| {
             // pool 条目附加每成员运行时状态 (核心价值: 用户要看 "现在打到哪份
             // 套餐/谁耗尽了")。member_status 只读无副作用 (GET 语义, 见其 doc)。
+            // v2: policy 参与 head 候选序派生; telemetry.enabled 控制每成员
+            // 遥测视图的缺席 (未启用 = wire v1 形态不变)。
             let pool_status = match &p.kind {
-                EffectiveProviderKind::Pool { members, .. } => {
-                    Some(state.pools.member_status(&p.id, members))
-                }
+                EffectiveProviderKind::Pool {
+                    members,
+                    policy,
+                    telemetry,
+                    ..
+                } => Some(
+                    state
+                        .pools
+                        .member_status(&p.id, members, *policy, telemetry.enabled),
+                ),
                 _ => None,
             };
             ProviderListItem {

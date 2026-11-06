@@ -37,6 +37,7 @@ pub mod dto;
 pub mod error;
 pub mod mock;
 pub mod pool;
+pub mod pool_telemetry;
 pub mod privacy;
 pub mod protect;
 pub mod provider;

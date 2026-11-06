@@ -337,6 +337,12 @@ async fn dispatch(
     let pool_watch = pool_hop.as_ref().and_then(|hop| {
         match state.providers.get_effective(&hop.pool_id).map(|p| p.kind) {
             Some(crate::provider::ProviderKind::Pool(cfg)) => {
+                // v2 遥测挂接 (POOL-7/8): 成员被解析为出口 — 维护锚点 (FEFO
+                // 降级键 + keep-alive 重锚) 与 "自然流量已重开窗" 判据。旁路写
+                // 遥测内存态, 不影响转发链任何字节; 非 pool 流量天然短路.
+                if let Some(member_id) = cfg.members.get(hop.member_idx) {
+                    state.pools.note_member_used(member_id);
+                }
                 Some(crate::pool::PoolWatch::new(hop, cfg, &state.pools))
             }
             _ => None,

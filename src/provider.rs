@@ -512,19 +512,19 @@ pub struct PoolProvider {
     /// 成员选择策略 (v2). 默认 `sequential` (现状兼容 — 列表序即优先级);
     /// `fefo` = 瓶颈窗口 FEFO: 遥测可见的 eligible 成员按 "仍有余额的最长
     /// 周期窗口" 的重置时刻升序 (越早重置越优先 — 易腐库存先出), 闹钟语义
-    /// 恒优先不变. 语义 SSOT: `crate::pool_telemetry` 头部.
+    /// 恒优先不变. 语义 SSOT: [`crate::pool_telemetry`] 头部.
     #[serde(default)]
     pub policy: PoolPolicy,
     /// 成员配额遥测 ([providers.telemetry] 子表, 默认关 — 现有部署零行为
     /// 变化). 周期逐成员调上游 monitor API, 结果供 FEFO 排序 / 续窗判定 /
-    /// WebUI 窗口表消费. 语义 SSOT: `crate::pool_telemetry` 头部.
+    /// WebUI 窗口表消费. 语义 SSOT: [`crate::pool_telemetry`] 头部.
     #[serde(default)]
     pub telemetry: PoolTelemetryConfig,
     /// 续窗 keep-alive ([providers.keep_alive] 子表, 默认关). 使用锚定
     /// (tumbling) 窗口下, 非活跃出口的成员窗口重置后无流量重开即冻结
     /// (补货节奏停摆且永不补偿); 开启后检测到成员窗口已重置且无自然流量,
     /// 在 flush + delay 后以该成员 key 发最小请求重开窗. 语义 SSOT:
-    /// `crate::pool_telemetry` 头部.
+    /// [`crate::pool_telemetry`] 头部.
     #[serde(default)]
     pub keep_alive: PoolKeepAliveConfig,
 }
@@ -560,7 +560,7 @@ fn default_monitor_endpoint() -> String {
 ///
 /// 默认全关闭 (`enabled = false`) — 现有部署零行为变化. 开启后 serve() 为
 /// 该 pool spawn 后台 worker (周期逐成员轮询 monitor API, 错峰顺序发起,
-/// 连续失败指数退避), 遥测结果存内存态 (`crate::pool_telemetry::PoolTelemetry`,
+/// 连续失败指数退避), 遥测结果存内存态 ([`crate::pool_telemetry::PoolTelemetry`],
 /// 不持久化 — 真相在上游, 重启重新拉取).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolTelemetryConfig {
@@ -1322,7 +1322,12 @@ impl DynamicTable<Provider> {
                     // 零成员表 clone.
                     let pool_id = cur.id.clone();
                     let candidates = pools
-                        .active_members(&pool_id, &pool.members, std::time::Instant::now())
+                        .active_members(
+                            &pool_id,
+                            &pool.members,
+                            std::time::Instant::now(),
+                            pool.policy,
+                        )
                         .map_err(RouteError::AllMembersExhausted)?;
                     // 悬空 / disabled 候选 → 跳过 (无标记) 取下一候选.
                     let (member_idx, next) = candidates
@@ -1591,6 +1596,9 @@ pub trait PoolPicker: Send + Sync {
     /// 优先级, 闹钟过期的顺带清除 — 成员回归列表头, 前缀缓存最大化); 全部
     /// 成员在闹钟期内 → [`AllMembersExhausted`] (含最早到期闹钟). `members`
     /// 是当前配置快照 — 实现方每次调用先做配置对齐 (WebUI 可随时改配置).
+    /// `policy` = 该 pool 的选择策略 (v2): sequential 保持列表序;
+    /// fefo 在列表序基础上按遥测重排 (闹钟语义恒优先 — 重排只作用于
+    /// 无闹钟候选的相对次序, 见 `crate::pool_telemetry::reorder` 语义).
     ///
     /// **只反映耗尽闹钟, 不反映配置可用性** — missing/disabled 成员的跳过
     /// 由调用方 (resolve_route) 对候选逐个 get_effective 检查, 无持久副作用
@@ -1600,6 +1608,7 @@ pub trait PoolPicker: Send + Sync {
         pool_id: &str,
         members: &[String],
         now: std::time::Instant,
+        policy: PoolPolicy,
     ) -> Result<Vec<usize>, AllMembersExhausted>;
 
     /// 标记成员耗尽 (幂等: 重复标记刷新 until — 探测失败重挂闹钟).

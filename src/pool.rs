@@ -58,7 +58,10 @@ use axum::http::{HeaderMap, StatusCode};
 use parking_lot::RwLock;
 use serde::Serialize;
 
-use crate::provider::{AllMembersExhausted, ExhaustConfig, PoolHop, PoolPicker, PoolProvider};
+use crate::pool_telemetry::{MemberTelemetryStatus, PoolTelemetry};
+use crate::provider::{
+    AllMembersExhausted, ExhaustConfig, PoolHop, PoolPicker, PoolPolicy, PoolProvider,
+};
 
 // ─── 成员状态机 ─────────────────────────────────────────────────────────────
 
@@ -130,11 +133,22 @@ fn align_runtime(rt: &mut PoolRuntime, members: &[String]) {
 #[derive(Debug, Default, Clone)]
 pub struct PoolStates {
     inner: std::sync::Arc<RwLock<HashMap<String, PoolRuntime>>>,
+    /// v2 成员遥测存储 (FEFO 排序键 + 锚点降级 + keep-alive 调度态 + WebUI
+    /// 观察面, 语义 SSOT = [`crate::pool_telemetry`] 头部). Clone 共享同一份
+    /// 底层状态 (Arc 语义同 `inner`); 成员 id 全局键 — 同一成员被多个 pool
+    /// 引用时天然共享同一份遥测.
+    pub(crate) telemetry: PoolTelemetry,
 }
 
 impl PoolStates {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 测试装配: 注入共享遥测存储 (集成测试先 `apply_poll` 灌遥测数据, 再走
+    /// `active_members` / `member_status` 验证 FEFO 序 — 与生产同一份共享).
+    pub fn with_telemetry(self, telemetry: PoolTelemetry) -> Self {
+        Self { telemetry, ..self }
     }
 
     /// 锁 + 取 pool 运行时 (不存在则按当前 members 新建) 并对齐配置 —
@@ -159,8 +173,18 @@ impl PoolStates {
     /// 实现取读锁 clone 后在锁外对齐, 不污染共享状态)。闹钟已过的 slot 观察
     /// 为 active (与 pick 顺带清除后的行为一致 — 观察不代跑 pick)。
     ///
+    /// v2: `policy` 参与 head 候选序复算 (sequential 列表序 / fefo 遥测重排 —
+    /// 候选复算是纯读路径, 与 pick 的顺带清除语义解耦); `telemetry_on` 控制
+    /// 每成员遥测视图的缺席 (pool 未启用遥测特性时 None, wire v1 形态不变)。
+    ///
     /// 纯数据, 无敏感值 (只有成员 id 与时刻, SEC-1 天然满足)。
-    pub fn member_status(&self, pool_id: &str, members: &[String]) -> Vec<MemberStatusView> {
+    pub fn member_status(
+        &self,
+        pool_id: &str,
+        members: &[String],
+        policy: PoolPolicy,
+        telemetry_on: bool,
+    ) -> Vec<MemberStatusView> {
         // 从未转发 / 已 reset 的 pool: fresh (全 Active) 折叠进统一映射路径 —
         // 只 clone 不插入, GET 无副作用语义不变 (fresh 对齐为 no-op).
         let mut rt = {
@@ -172,20 +196,44 @@ impl PoolStates {
         };
         align_runtime(&mut rt, members);
         let now = Instant::now();
+        // head 候选序无副作用复算: 过滤闹钟 (过期视为可用, 与下方 slot→view 映射
+        // 同判据) + 按 policy 重排 — 不走 active_members (它会写锁清除过期闹钟 +
+        // 创建 entry, 违反本方法的 GET 无副作用承诺).
+        let candidates: Vec<usize> = rt
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !matches!(s, MemberSlot::Exhausted { until } if *until > now))
+            .map(|(i, _)| i)
+            .collect();
+        let ordered = match policy {
+            PoolPolicy::Sequential => candidates,
+            PoolPolicy::Fefo => self.telemetry.reorder_fefo(candidates, members),
+        };
+        let head_idx = ordered.first().copied();
         rt.slots
             .iter()
             .zip(members)
-            .map(|(slot, id)| match *slot {
-                MemberSlot::Active => MemberStatusView::active(id),
-                MemberSlot::Exhausted { until } if until > now => MemberStatusView {
+            .enumerate()
+            .map(|(idx, (slot, id))| {
+                let (active, resume_in_secs) = match *slot {
+                    MemberSlot::Active => (true, None),
+                    MemberSlot::Exhausted { until } if until > now => (
+                        false,
+                        // 向上取整 (div_ceil): 毫秒级残余不显示为 0s (用户视角
+                        // "还剩不到 1s" 无意义), 整秒不虚加.
+                        Some(((until - now).as_millis() as u64).div_ceil(1000)),
+                    ),
+                    // 闹钟已过 (until <= now): 观察为可用, 不代跑解析的清除.
+                    MemberSlot::Exhausted { .. } => (true, None),
+                };
+                MemberStatusView {
                     id: id.clone(),
-                    active: false,
-                    // 向上取整 (div_ceil): 毫秒级残余不显示为 0s (用户视角
-                    // "还剩不到 1s" 无意义), 整秒不虚加.
-                    resume_in_secs: Some(((until - now).as_millis() as u64).div_ceil(1000)),
-                },
-                // 闹钟已过 (until <= now): 观察为可用, 不代跑解析的清除.
-                MemberSlot::Exhausted { .. } => MemberStatusView::active(id),
+                    active,
+                    resume_in_secs,
+                    head: Some(idx) == head_idx,
+                    telemetry: telemetry_on.then(|| self.telemetry.member_view(id)),
+                }
             })
             .collect()
     }
@@ -195,6 +243,47 @@ impl PoolStates {
     /// Active 重建 — 语义等价 "从未耗尽"。
     pub fn reset(&self, pool_id: &str) {
         self.inner.write().remove(pool_id);
+    }
+
+    /// dispatch 挂接 (pool 流量解析成功后调用): 成员被解析为出口 — 维护遥测
+    /// 锚点冷启动/滚动重锚 + keep-alive 的 "自然流量已重开窗" 判据 (语义 SSOT
+    /// = [`PoolTelemetry::note_used`])。member id 全局键, 无 pool 配置参数;
+    /// 幂等, 纯内存写, 永不失败 (ROB-*)。
+    pub fn note_member_used(&self, member_id: &str) {
+        self.telemetry.note_used(member_id);
+    }
+
+    /// 该 pool 当前仍有效的成员闹钟 → (成员 id, 恢复墙钟时刻) 列表 — keep-alive
+    /// kick 调度源之一 (next_flush_time 精确闹钟 = 下一窗口锚定, 恒精确优先)。
+    /// 只读 (member_status 同型的无副作用观察: clone + 锁外对齐)。
+    ///
+    /// Instant → SystemTime 换算 = 现取基准差值转移 (微秒级误差 — 锚点本就是
+    /// 估计语义, POOL-8 的精度边界远宽于此)。
+    pub(crate) fn active_alarms(
+        &self,
+        pool_id: &str,
+        members: &[String],
+    ) -> Vec<(String, SystemTime)> {
+        let mut rt = {
+            let guard = self.inner.read();
+            guard
+                .get(pool_id)
+                .cloned()
+                .unwrap_or_else(|| PoolRuntime::fresh(members))
+        };
+        align_runtime(&mut rt, members);
+        let now_i = Instant::now();
+        let now_s = SystemTime::now();
+        rt.slots
+            .iter()
+            .zip(members)
+            .filter_map(|(slot, id)| match *slot {
+                MemberSlot::Exhausted { until } if until > now_i => {
+                    Some((id.clone(), now_s + (until - now_i)))
+                }
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -212,7 +301,7 @@ impl MemberSlot {
 /// 单个成员的运行时观察视图 ([`PoolStates::member_status`] 的产物, WebUI list
 /// 的 pool 状态徽章数据源)。纯数据 — 只有成员 id 与时刻/秒数, 无敏感值
 /// (SEC-1 天然满足, 勿在此类型上附加任何 secret 相关字段)。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MemberStatusView {
     /// 成员 id (与配置 members 按位置对齐)。
     pub id: String,
@@ -220,14 +309,35 @@ pub struct MemberStatusView {
     pub active: bool,
     /// 距恢复闹钟的剩余秒 (向上取整); `None` = active。
     pub resume_in_secs: Option<u64>,
+    /// 当前活跃出口 (head 候选序第一个 — sequential 列表序 / fefo 遥测重排;
+    /// WebUI pool 徽章 "当前命中成员" 的服务端派生判据)。false 省略 (先例同
+    /// `api_key_file_configured`)。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub head: bool,
+    /// v2 每成员遥测观察 (窗口表 + 调度语义态; pool 未启用 telemetry 特性时
+    /// 缺席, wire v1 形态不变)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<MemberTelemetryStatus>,
 }
 
 impl MemberStatusView {
+    #[cfg(test)]
     fn active(id: &str) -> Self {
         Self {
             id: id.to_string(),
             active: true,
             resume_in_secs: None,
+            head: false,
+            telemetry: None,
+        }
+    }
+
+    /// 测试期望形态: active 且是 head 候选 (v2 head 标记).
+    #[cfg(test)]
+    fn head(id: &str) -> Self {
+        Self {
+            head: true,
+            ..Self::active(id)
         }
     }
 }
@@ -240,6 +350,11 @@ impl PoolPicker for PoolStates {
     /// 自动回归; GET /models 探针复用同一路径亦安全)。全部成员在闹钟期内
     /// → Err (含最早到期时刻)。
     ///
+    /// v2: `policy = fefo` 时在候选 (列表序) 上按遥测重排 (POOL-7 — 瓶颈
+    /// 窗口 FEFO, 分桶/平手规则 SSOT = `PoolTelemetry::reorder_fefo`);
+    /// **闹钟语义恒优先** (重排只作用于本方法已过滤的无闹钟候选的相对次序),
+    /// 遥测缺失成员落 NoData 桶保持列表序 (sequential 兜底)。
+    ///
     /// 拿写锁而非读锁: 解析可能写三处 (首次 entry 插入 / 配置对齐重建 /
     /// 过期闹钟清除), 读升级写不存在, 语义简单优先。
     fn active_members(
@@ -247,8 +362,9 @@ impl PoolPicker for PoolStates {
         pool_id: &str,
         members: &[String],
         now: Instant,
+        policy: PoolPolicy,
     ) -> Result<Vec<usize>, AllMembersExhausted> {
-        self.with_pool(pool_id, members, |rt| {
+        let out = self.with_pool(pool_id, members, |rt| {
             let mut out = Vec::new();
             for (idx, slot) in rt.slots.iter_mut().enumerate() {
                 match *slot {
@@ -269,6 +385,10 @@ impl PoolPicker for PoolStates {
             } else {
                 Ok(out)
             }
+        })?;
+        Ok(match policy {
+            PoolPolicy::Sequential => out,
+            PoolPolicy::Fefo => self.telemetry.reorder_fefo(out, members),
         })
     }
 
@@ -585,6 +705,14 @@ impl PoolWatch {
             .unwrap_or_else(|| clamp_resume(now, now, self.cfg.cooldown_secs));
         self.states
             .mark_member_exhausted(&self.pool_id, &self.cfg.members, self.member_idx, until);
+        // v2 (POOL-8): 恢复时刻 = 下一窗口的锚定估计 (flush 即新窗口起点;
+        // 兜底闹钟按 "假定到点已重置" 近似锚定 — documented approximation,
+        // 仅在遥测缺席时被消费). Instant→SystemTime 差值转移 (微秒级误差,
+        // 锚点本就是估计语义).
+        if let Some(member) = self.cfg.members.get(self.member_idx) {
+            let flush_wall = SystemTime::now() + until.saturating_duration_since(now);
+            self.states.telemetry.on_precise_flush(member, flush_wall);
+        }
         let member = self
             .cfg
             .members
@@ -611,7 +739,7 @@ mod tests {
     use axum::http::HeaderValue;
     use proptest::prelude::*;
 
-    use crate::provider::PoolPicker;
+    use crate::provider::{PoolPicker, PoolPolicy};
     use axum::http::HeaderName;
 
     fn members(ids: &[&str]) -> Vec<String> {
@@ -1143,9 +1271,19 @@ mod tests {
         let pools = PoolStates::new();
         let m = members(&["a", "b", "c"]);
         let now = Instant::now();
-        assert_eq!(pools.active_members("pl", &m, now).unwrap(), vec![0, 1, 2]);
+        assert_eq!(
+            pools
+                .active_members("pl", &m, now, PoolPolicy::Sequential)
+                .unwrap(),
+            vec![0, 1, 2]
+        );
         // 重复调用稳定 (无游标 — 状态不变则结果不变).
-        assert_eq!(pools.active_members("pl", &m, now).unwrap(), vec![0, 1, 2]);
+        assert_eq!(
+            pools
+                .active_members("pl", &m, now, PoolPolicy::Sequential)
+                .unwrap(),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -1158,21 +1296,36 @@ mod tests {
         pools.mark_member_exhausted("pl", &m, 0, t0 + Duration::from_secs(100));
         assert_eq!(
             pools
-                .active_members("pl", &m, t0 + Duration::from_secs(1))
+                .active_members(
+                    "pl",
+                    &m,
+                    t0 + Duration::from_secs(1),
+                    PoolPolicy::Sequential
+                )
                 .unwrap(),
             vec![1]
         );
         // 闹钟未过: 仍只有成员 1.
         assert_eq!(
             pools
-                .active_members("pl", &m, t0 + Duration::from_secs(99))
+                .active_members(
+                    "pl",
+                    &m,
+                    t0 + Duration::from_secs(99),
+                    PoolPolicy::Sequential
+                )
                 .unwrap(),
             vec![1]
         );
         // 闹钟已过: 成员 0 回归列表头 (顺带清除为 Active).
         assert_eq!(
             pools
-                .active_members("pl", &m, t0 + Duration::from_secs(101))
+                .active_members(
+                    "pl",
+                    &m,
+                    t0 + Duration::from_secs(101),
+                    PoolPolicy::Sequential
+                )
                 .unwrap(),
             vec![0, 1]
         );
@@ -1192,7 +1345,9 @@ mod tests {
         pools.mark_member_exhausted("pl", &m, 0, t0 + Duration::from_secs(300));
         pools.mark_member_exhausted("pl", &m, 1, t0 + Duration::from_secs(200));
         pools.mark_member_exhausted("pl", &m, 2, t0 + Duration::from_secs(100));
-        let err = pools.active_members("pl", &m, t0).unwrap_err();
+        let err = pools
+            .active_members("pl", &m, t0, PoolPolicy::Sequential)
+            .unwrap_err();
         assert_eq!(err.pool_id, "pl");
         assert_eq!(err.earliest_resume, Some(t0 + Duration::from_secs(100)));
     }
@@ -1233,10 +1388,10 @@ mod tests {
         // GET 语义; 内部 map 保持空, 反复查询不膨胀).
         let pools = PoolStates::new();
         let m = members(&["a", "b"]);
-        let st = pools.member_status("pl", &m);
+        let st = pools.member_status("pl", &m, PoolPolicy::Sequential, false);
         assert_eq!(
             st,
-            vec![MemberStatusView::active("a"), MemberStatusView::active("b")]
+            vec![MemberStatusView::head("a"), MemberStatusView::active("b")]
         );
         assert!(pools.inner.read().is_empty(), "GET must not create state");
     }
@@ -1255,11 +1410,12 @@ mod tests {
             1,
             t0.checked_sub(Duration::from_secs(1)).unwrap_or(t0), // 早已过期的闹钟
         );
-        let st = pools.member_status("pl", &m);
+        let st = pools.member_status("pl", &m, PoolPolicy::Sequential, false);
         assert_eq!(st[0].id, "a");
         assert!(!st[0].active);
         assert_eq!(st[0].resume_in_secs, Some(3600), "ceil to full seconds");
-        assert_eq!(st[1], MemberStatusView::active("b"));
+        // a 耗尽 → head 候选 = b (v2: head 是候选序第一个, 耗尽成员不占位).
+        assert_eq!(st[1], MemberStatusView::head("b"));
     }
 
     #[test]
@@ -1270,9 +1426,9 @@ mod tests {
         let m0 = members(&["a", "b"]);
         pools.mark_member_exhausted("pl", &m0, 0, Instant::now() + Duration::from_secs(50));
         let m1 = members(&["a", "c"]);
-        let st = pools.member_status("pl", &m1);
+        let st = pools.member_status("pl", &m1, PoolPolicy::Sequential, false);
         assert!(!st[0].active, "same-position same-id keeps state");
-        assert_eq!(st[1], MemberStatusView::active("c"));
+        assert_eq!(st[1], MemberStatusView::head("c"));
     }
 
     #[test]
@@ -1286,11 +1442,103 @@ mod tests {
         pools.mark_member_exhausted("pl", &m, 1, t0 + Duration::from_secs(999));
         pools.reset("pl");
         assert_eq!(
-            pools.member_status("pl", &m),
-            vec![MemberStatusView::active("a"), MemberStatusView::active("b")]
+            pools.member_status("pl", &m, PoolPolicy::Sequential, false),
+            vec![MemberStatusView::head("a"), MemberStatusView::active("b")]
         );
         pools.reset("pl"); // 幂等: 不存在条目时 remove 是 no-op.
-        assert_eq!(pools.active_members("pl", &m, t0).unwrap(), vec![0, 1]);
+        assert_eq!(
+            pools
+                .active_members("pl", &m, t0, PoolPolicy::Sequential)
+                .unwrap(),
+            vec![0, 1]
+        );
+    }
+
+    // ─── v2: FEFO 策略 + 遥测视图 ─────────────────────────────────────────
+
+    /// 灌一份新鲜遥测 (5h 窗, 指定重置时刻; 细节控制走 pool_telemetry 的矩阵
+    /// 测试, 这里只需要可排序的键).
+    fn tel_with_window(tel: &crate::pool_telemetry::PoolTelemetry, member: &str, reset_ms: i64) {
+        use crate::pool_telemetry::WindowTel;
+        tel.apply_poll(
+            member,
+            Ok(vec![WindowTel {
+                len_ms: 18_000_000,
+                unit: 3,
+                next_reset_ms: reset_ms,
+                used: 0.0,
+                limit: 100.0,
+                remaining: 100.0,
+            }]),
+        );
+    }
+
+    #[test]
+    fn active_members_fefo_reorders_by_telemetry() {
+        // fefo: 候选按瓶颈窗重置时刻升序重排; sequential: 列表序不变 (现状兼容);
+        // 无遥测成员 fefo 下落 NoData 桶保持相对列表序.
+        let tel = crate::pool_telemetry::PoolTelemetry::new();
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        tel_with_window(&tel, "a", base + 7_200_000); // a: +2h
+        tel_with_window(&tel, "b", base + 3_600_000); // b: +1h (最早重置)
+        let pools = PoolStates::new().with_telemetry(tel);
+        let m = members(&["a", "b", "c"]); // c 无遥测
+        let t0 = Instant::now();
+        // sequential: 列表序 (现状, 零行为变化).
+        assert_eq!(
+            pools
+                .active_members("pl", &m, t0, PoolPolicy::Sequential)
+                .unwrap(),
+            vec![0, 1, 2]
+        );
+        // fefo: b (最早重置) 升到头, c (无遥测) 垫底, 稳定保持 a/b 相对序在内.
+        assert_eq!(
+            pools
+                .active_members("pl", &m, t0, PoolPolicy::Fefo)
+                .unwrap(),
+            vec![1, 0, 2]
+        );
+        // 闹钟语义恒优先: b 耗尽 → fefo 只重排剩余候选 (a 头, c 次).
+        pools.mark_member_exhausted("pl", &m, 1, t0 + Duration::from_secs(3600));
+        assert_eq!(
+            pools
+                .active_members("pl", &m, t0, PoolPolicy::Fefo)
+                .unwrap(),
+            vec![0, 2]
+        );
+    }
+
+    #[test]
+    fn member_status_telemetry_view_and_head_under_fefo() {
+        // telemetry_on: Some 视图 (窗口表数据源) + head 按 fefo 候选序派生;
+        // telemetry_off: None (wire v1 形态).
+        let tel = crate::pool_telemetry::PoolTelemetry::new();
+        let base = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        tel_with_window(&tel, "a", base + 7_200_000);
+        tel_with_window(&tel, "b", base + 3_600_000);
+        let pools = PoolStates::new().with_telemetry(tel);
+        let m = members(&["a", "b"]);
+        let st = pools.member_status("pl", &m, PoolPolicy::Fefo, true);
+        assert!(st[1].head, "fefo head = earliest reset member");
+        assert!(!st[0].head);
+        assert!(
+            st[0]
+                .telemetry
+                .as_ref()
+                .is_some_and(|t| !t.windows.is_empty()),
+            "telemetry view attached"
+        );
+        let st_off = pools.member_status("pl", &m, PoolPolicy::Fefo, false);
+        assert!(
+            st_off.iter().all(|s| s.telemetry.is_none()),
+            "v1 wire shape"
+        );
     }
 
     // ─── 配置对齐重建 ─────────────────────────────────────────────────────
@@ -1308,7 +1556,9 @@ mod tests {
         //    旧 b vs 新 c → 新成员 Active.
         let m1 = members(&["a", "c"]);
         assert_eq!(
-            pools.active_members("pl", &m1, t0).unwrap(),
+            pools
+                .active_members("pl", &m1, t0, PoolPolicy::Sequential)
+                .unwrap(),
             vec![1],
             "c is active, a stays alarmed"
         );
@@ -1316,7 +1566,12 @@ mod tests {
         // ② 顺序变化 [a, c] → [c, a]: 逐位置比较 → 两位置 id 都变了 → 全新
         //    Active (耗尽状态不跨顺序迁移 — id 变了视为新成员).
         let m2 = members(&["c", "a"]);
-        assert_eq!(pools.active_members("pl", &m2, t0).unwrap(), vec![0, 1]);
+        assert_eq!(
+            pools
+                .active_members("pl", &m2, t0, PoolPolicy::Sequential)
+                .unwrap(),
+            vec![0, 1]
+        );
         assert_eq!(
             slots_of(&pools, "pl"),
             vec![MemberSlot::Active, MemberSlot::Active]
@@ -1324,7 +1579,12 @@ mod tests {
 
         // ③ 同列表重复解析: 状态保留 (完全一致不重建).
         pools.mark_member_exhausted("pl", &m2, 1, t0 + Duration::from_secs(50));
-        assert_eq!(pools.active_members("pl", &m2, t0).unwrap(), vec![0]);
+        assert_eq!(
+            pools
+                .active_members("pl", &m2, t0, PoolPolicy::Sequential)
+                .unwrap(),
+            vec![0]
+        );
         assert_eq!(
             slots_of(&pools, "pl")[1],
             MemberSlot::Exhausted {
@@ -1454,7 +1714,9 @@ mod tests {
             w.detect_and_mark(status, &HeaderMap::new(), body);
         }
         assert_eq!(
-            pools.active_members("pl", &m, Instant::now()).unwrap(),
+            pools
+                .active_members("pl", &m, Instant::now(), PoolPolicy::Sequential)
+                .unwrap(),
             vec![0, 1],
             "no signal → members stay active (2xx short-circuit + non-signal errors)"
         );
@@ -1488,7 +1750,7 @@ mod tests {
                     for i in 0..256usize {
                         let members = &snapshots[(i + t) % snapshots.len()];
                         let now = Instant::now();
-                        let _ = pools.active_members("pl", members, now);
+                        let _ = pools.active_members("pl", members, now, PoolPolicy::Sequential);
                         // mark: 概率性越界 (上界 members.len(), ROB 并发面) +
                         // 短闹钟 (0..60s, 在途自愈窗口).
                         let idx = (i * 3 + t) % (members.len() + 1);
@@ -1496,7 +1758,8 @@ mod tests {
                         pools.mark_member_exhausted("pl", members, idx, until);
                         if i % 32 == 0 {
                             // 观察面并发混入 (读锁 clone 路径, 只读无副作用).
-                            let _ = pools.member_status("pl", members);
+                            let _ =
+                                pools.member_status("pl", members, PoolPolicy::Sequential, false);
                         }
                     }
                 })
@@ -1512,7 +1775,7 @@ mod tests {
         // 等长对齐全 Active (并发交错不残留永久 Exhausted — 闹钟自愈).
         let far = Instant::now() + RESUME_CAP;
         let idxs = pools
-            .active_members("pl", &id_pool, far)
+            .active_members("pl", &id_pool, far, PoolPolicy::Sequential)
             .expect("far-future pick must recover all members");
         assert_eq!(
             idxs,
@@ -1576,7 +1839,7 @@ mod tests {
             for (op_idx, until_off, advance, reconfig) in &ops {
                 now += Duration::from_secs(*advance);
                 // 每步 pick: 任意中间状态下 sound.
-                let picked = pools.active_members("pl", &members, now);
+                let picked = pools.active_members("pl", &members, now, PoolPolicy::Sequential);
                 match &picked {
                     Ok(idxs) => {
                         pick_count += 1;

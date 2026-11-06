@@ -6078,11 +6078,12 @@ async fn providers_api_pool_create_roundtrip_and_default_exhaust() {
     );
 
     // list: pool 条目附带 pool_status (从未转发 → 全 active, 字段形状锁定).
+    // v2: 列表序第一个候选标记 head = true (当前活跃出口), 其余 head 省略.
     let entry = get_provider_entry(&client, &proxy_url, "glm-pool").await;
     assert_eq!(
         entry["pool_status"],
         serde_json::json!([
-            {"id": "oa-main", "active": true, "resume_in_secs": null},
+            {"id": "oa-main", "active": true, "head": true, "resume_in_secs": null},
             {"id": "glm-acc2", "active": true, "resume_in_secs": null},
         ])
     );
