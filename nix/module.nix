@@ -467,6 +467,119 @@ in
               default = null;
               description = "kind=pool 的兜底闹钟时长 (秒): 信号命中但解析不出精确恢复时刻时成员挂起 now+cooldown. null = 省略 = 上游默认 60.";
             };
+            policy = lib.mkOption {
+              type = lib.types.nullOr (
+                lib.types.enum [
+                  "sequential"
+                  "fefo"
+                ]
+              );
+              default = null;
+              description = ''
+                kind=pool 的成员选择策略 (v2 池调度). null = 省略 = 上游默认
+                sequential (列表序 failover, 现状兼容). "fefo" = 瓶颈窗口 FEFO:
+                遥测可见的 eligible 成员按 "仍有余额的最长周期窗口" 的重置时刻
+                升序 (越早重置越优先 — 易腐库存先出); 遥测缺失成员保持列表序
+                兜底; 闹钟语义恒优先. 需配合 telemetry 启用方有排序键.
+              '';
+            };
+            telemetry = lib.mkOption {
+              type = lib.types.nullOr (
+                lib.types.submodule {
+                  options = {
+                    enable = lib.mkOption {
+                      type = lib.types.bool;
+                      default = false;
+                      description = "成员配额遥测总开关 (默认关 — 零行为变化). 开启后 serve() 为该 pool spawn 后台 worker: 周期逐成员调上游 monitor API (错峰顺序发起, 连续失败指数退避), 结果供 FEFO 排序 / 续窗判定 / WebUI 窗口表消费.";
+                    };
+                    intervalSecs = lib.mkOption {
+                      type = lib.types.nullOr lib.types.ints.unsigned;
+                      default = null;
+                      description = "轮询周期基准 (秒). null = 省略 = 上游默认 180; 连续失败时按 interval × 2^min(连败数,4) 指数退避.";
+                    };
+                    endpoint = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = ''monitor API 端点. null = 省略 = 上游默认 "https://open.bigmodel.cn/api/monitor/usage/quota/limit" (智谱国内域; 国际域 api.z.ai 同路径可配覆盖). 鉴权口径 = 成员自身 api key 直传 Authorization 头 (无 Bearer 前缀 — 与 chat 端点不同, 上游事实).'';
+                    };
+                  };
+                }
+              );
+              default = null;
+              description = "kind=pool 的成员配额遥测 (v2). null = 省略整段 = 上游默认全关.";
+            };
+            keepAlive = lib.mkOption {
+              type = lib.types.nullOr (
+                lib.types.submodule {
+                  options = {
+                    enable = lib.mkOption {
+                      type = lib.types.bool;
+                      default = false;
+                      description = "续窗 keep-alive 总开关 (默认关). 使用锚定 (tumbling) 窗口下, 非活跃出口的成员窗口重置后无流量重开即冻结 (补货节奏停摆); 开启后 worker 检测到窗口已重置且无自然流量, 在 flush + delaySecs 后以该成员 key 发最小 chat 请求 (1 token) 重开窗.";
+                    };
+                    model = lib.mkOption {
+                      type = lib.types.nullOr lib.types.str;
+                      default = null;
+                      description = ''kick 请求的模型 (OpenAI chat 形态, 发往成员自身的 OpenAI 协议端点). null = 省略 = 上游默认 "glm-5.3-flash" (flash 档 — 廉价快回, 唯一目的是重开窗口).'';
+                    };
+                    maxTokens = lib.mkOption {
+                      type = lib.types.nullOr lib.types.ints.unsigned;
+                      default = null;
+                      description = "kick 请求的 max_tokens. null = 省略 = 上游默认 1 (最小请求).";
+                    };
+                    delaySecs = lib.mkOption {
+                      type = lib.types.nullOr lib.types.ints.unsigned;
+                      default = null;
+                      description = "flush 后的等待 ε (秒) — 让自然流量先重开窗, 避免不必要的 kick. null = 省略 = 上游默认 30.";
+                    };
+                    peakAvoidance = lib.mkOption {
+                      type = lib.types.nullOr (
+                        lib.types.submodule {
+                          options = {
+                            enable = lib.mkOption {
+                              type = lib.types.bool;
+                              default = false;
+                              description = "峰时规避开关 (多倍计费窗口内推迟 kick).";
+                            };
+                            days = lib.mkOption {
+                              type = lib.types.nullOr (
+                                lib.types.listOf (
+                                  lib.types.enum [
+                                    "mon"
+                                    "tue"
+                                    "wed"
+                                    "thu"
+                                    "fri"
+                                    "sat"
+                                    "sun"
+                                  ]
+                                )
+                              );
+                              default = null;
+                              description = ''峰时星期集合 (本地时区). null = 省略 = 上游默认 ["mon" "tue" "wed" "thu" "fri"]; [] = 永不峰时.'';
+                            };
+                            startHour = lib.mkOption {
+                              type = lib.types.nullOr (lib.types.ints.between 0 23);
+                              default = null;
+                              description = "峰时起始小时 (含, 本地时区). null = 省略 = 上游默认 14.";
+                            };
+                            endHour = lib.mkOption {
+                              type = lib.types.nullOr (lib.types.ints.between 1 24);
+                              default = null;
+                              description = "峰时结束小时 (不含; 24 = 到午夜). null = 省略 = 上游默认 18. render 层校验 startHour < endHour (对齐上游 validate).";
+                            };
+                          };
+                        }
+                      );
+                      default = null;
+                      description = "峰时规避 (kick 推迟窗口). null = 省略整段 = 上游默认 (关, 周一至周五 14-18 时配置形态).";
+                    };
+                  };
+                }
+              );
+              default = null;
+              description = "kind=pool 的续窗 keep-alive (v2). null = 省略整段 = 上游默认全关.";
+            };
           };
         }
       );

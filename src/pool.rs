@@ -1345,6 +1345,9 @@ mod tests {
                 members: members.to_vec(),
                 exhaust: ExhaustConfig::default(),
                 cooldown_secs,
+                policy: Default::default(),
+                telemetry: Default::default(),
+                keep_alive: Default::default(),
             },
             pools,
         )

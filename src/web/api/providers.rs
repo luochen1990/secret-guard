@@ -608,6 +608,17 @@ pub(crate) struct UpsertProviderRequest {
     /// 兜底闹钟时长 (秒). 三态语义同 `exhaust` (None = 保留旧值 / 默认 60).
     #[serde(default)]
     pub cooldown_secs: Option<u64>,
+    /// 成员选择策略 (v2). 三态语义同 `exhaust` (None = 保留旧值 / 默认
+    /// sequential). 仅 Pool 构造消费.
+    #[serde(default)]
+    pub policy: Option<crate::provider::PoolPolicy>,
+    /// 配额遥测配置. 三态语义同 `exhaust` — None = 保留旧值 (PUT) / 全默认
+    /// (POST 创建, = 关闭); 显式值 = 整体替换.
+    #[serde(default)]
+    pub telemetry: Option<crate::provider::PoolTelemetryConfig>,
+    /// 续窗 keep-alive 配置. 三态语义同 `exhaust`.
+    #[serde(default)]
+    pub keep_alive: Option<crate::provider::PoolKeepAliveConfig>,
     #[serde(default = "crate::provider::default_true")]
     pub enabled: bool,
 }
@@ -624,10 +635,10 @@ impl UpsertProviderRequest {
         }
     }
 
-    /// Pool 三字段回填: None = 保留旧值。members 受 `explicit_router` 哨兵
+    /// Pool v2 字段回填: None = 保留旧值。members 受 `explicit_router` 哨兵
     /// (省略式 pool→router 切换不回填 members, 同 [`Self::backfill_routes`]);
-    /// exhaust/cooldown 属 Pool 构造, 对方构造不消费, 恒回填无害。dynamic /
-    /// effective 两层共用。
+    /// exhaust/cooldown/policy/telemetry/keep_alive 属 Pool 构造, 对方构造不
+    /// 消费, 恒回填无害。dynamic / effective 两层共用。
     fn backfill_pool(&mut self, p: &crate::provider::PoolProvider, explicit_router: bool) {
         if self.members.is_none() && !explicit_router {
             self.members = Some(p.members.clone());
@@ -637,6 +648,15 @@ impl UpsertProviderRequest {
         }
         if self.cooldown_secs.is_none() {
             self.cooldown_secs = Some(p.cooldown_secs);
+        }
+        if self.policy.is_none() {
+            self.policy = Some(p.policy);
+        }
+        if self.telemetry.is_none() {
+            self.telemetry = Some(p.telemetry.clone());
+        }
+        if self.keep_alive.is_none() {
+            self.keep_alive = Some(p.keep_alive.clone());
         }
     }
 
@@ -673,6 +693,11 @@ impl UpsertProviderRequest {
                     cooldown_secs: self
                         .cooldown_secs
                         .unwrap_or_else(crate::provider::default_pool_cooldown_secs),
+                    // v2 三字段同型: None (创建/切换构造) = 默认 (sequential /
+                    // 遥测关 / 续窗关).
+                    policy: self.policy.unwrap_or_default(),
+                    telemetry: self.telemetry.unwrap_or_default(),
+                    keep_alive: self.keep_alive.unwrap_or_default(),
                 })
             }
             (None, Some(routes)) => {

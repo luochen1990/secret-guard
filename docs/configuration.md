@@ -335,6 +335,21 @@ secret-guard 检测到"窗口限额耗尽"信号后自动切换到下一个成�
 | `exhaust.codes` | string[] | `["1308", "1310"]` | code 通道 (匹配语义见下). |
 | `exhaust.headers` | string[] | (Claude unified 两项, 见内置默认表) | header 通道 (匹配语义见下). 畸形条目 (无 `=` / 非法 header 名) 写入时 WARN, 永不匹配. |
 | `cooldown_secs` | u64 | `60` | 兜底闹钟时长 (秒): 信号命中但解析不出精确恢复时刻时, 成员挂起 now + cooldown. 也是闹钟下限 (防探测风暴; 解析出的时刻统一 clamp 到 [cooldown, 7d], 且 7d 封顶优先 — cooldown 配超 7d 时按下限折叠到 7d). |
+| `policy` | string | `"sequential"` | 成员选择策略: `"sequential"` (默认, 列表序 failover, 现状兼容) / `"fefo"` (瓶颈窗口 FEFO — 见下"池调度 v2"节). |
+| `telemetry` | table | (全关) | 成员配额遥测 (见下"池调度 v2"节). 省略整段 = 全关. |
+| `telemetry.enabled` | bool | `false` | 总开关. 开启后周期逐成员调上游 monitor API (错峰 + 连败指数退避), 结果供 FEFO 排序 / 续窗判定 / WebUI 窗口表消费. |
+| `telemetry.interval_secs` | u64 | `180` | 轮询周期基准 (秒); 连败时按 interval × 2^min(连败数, 4) 退避 (上限 16×). |
+| `telemetry.endpoint` | string | 智谱国内域 monitor 端点 | monitor API 端点 (鉴权 = 成员自身 api key 直传 Authorization 头, **无 Bearer 前缀** — 与 chat 端点不同, 上游事实). |
+| `keep_alive` | table | (全关) | 续窗 keep-alive (见下"池调度 v2"节). 省略整段 = 全关. |
+| `keep_alive.enabled` | bool | `false` | 总开关. 开启后 worker 检测到成员窗口已重置且无自然流量重开, 在 flush + delay 后以该成员 key 发 1-token chat 请求重开窗 (防 tumbling 窗口冻结). |
+| `keep_alive.model` | string | `"glm-5.3-flash"` | kick 请求的模型 (OpenAI chat 形态, 发往成员自身的 OpenAI 协议端点; flash 档 — 廉价快回). |
+| `keep_alive.max_tokens` | u32 | `1` | kick 请求的 max_tokens (最小请求). |
+| `keep_alive.delay_secs` | u64 | `30` | flush 后的等待 ε (秒) — 让自然流量先重开窗. |
+| `keep_alive.peak_avoidance` | table | (关) | 峰时规避 (多倍计费窗口内推迟 kick). 省略整段 = 关. |
+| `keep_alive.peak_avoidance.enabled` | bool | `false` | 峰时规避开关. |
+| `keep_alive.peak_avoidance.days` | string[] | `["mon".."fri"]` | 峰时星期集合 (本地时区); `[]` = 永不峰时. |
+| `keep_alive.peak_avoidance.start_hour` | u8 | `14` | 峰时起始小时 (含). 须满足 0 ≤ start < end ≤ 24 (启动校验). |
+| `keep_alive.peak_avoidance.end_hour` | u8 | `18` | 峰时结束小时 (不含; 24 = 到午夜). |
 
 > **字段级替换语义**: 显式配某字段 = **替换**该字段默认值 (空数组 = 显式关闭该通道);
 > 想"删掉默认表里某个码" = 重抄剩余码. 这是有意设计 (保留删除能力).
@@ -354,6 +369,26 @@ secret-guard 检测到"窗口限额耗尽"信号后自动切换到下一个成�
 时区无后缀两格式) → Anthropic `anthropic-ratelimit-*-reset` header 族 (RFC3339 /
 unix 秒, 多值取最晚). 全部失败 → `now + cooldown_secs` 兜底. 解析出的时刻统一 clamp
 到 `[now + cooldown_secs, +7d]`.
+
+**池调度 v2** (`policy = "fefo"` + `telemetry` + `keep_alive`, 全部默认关 — 现有部署
+零行为变化):
+
+- **瓶颈窗口 FEFO** (`policy = "fefo"`): 遥测可见的 eligible 成员按 "仍有余额的最长
+  周期窗口" 的重置时刻**升序**排列 (越早重置越优先 — 易腐库存先出), 一条规则覆盖
+  lite FEFO / 周限储备 / 临周重置收割三形态. 分桶序: 有键 (遥测精确 ∪ 锚点估计) <
+  冻结 (新鲜但零窗口) < 无遥测 (sequential 列表序兜底) < 遥测耗尽 (垫底但保留候选,
+  防陈旧遥测误 503); 平手 = 列表序. **闹钟语义恒优先** — 重排只作用于无闹钟候选的
+  相对次序.
+- **成员配额遥测** (`telemetry.enabled = true`): 后台 worker 周期逐成员调 monitor API
+  (信封 `success == true` 权威; `data.limits[]` 只取 `TOKENS_LIMIT` / `CREDIT_LIMIT`,
+  `unit` 毫秒表 3=小时 / 6=周), 内存态不持久化. 遥测超 600s 视为陈旧 → 本地锚点
+  估计降级 (窗口首次请求时刻 + 窗口时长; 1308/1310 的 `next_flush_time` 精确闹钟
+  恒优先).
+- **续窗 keep-alive** (`keep_alive.enabled = true`): 使用锚定 (tumbling) 窗口下, 非活跃
+  出口的成员窗口重置后无流量重开即**冻结** (补货节奏停停且永不补偿). kick 判定序:
+  窗口已运行 > 自然流量已重开 / 头部候选 > 峰时推迟 > 发送; 判不出偏 kick (误 kick
+  无害 — 1-token flash 请求). 峰时规避默认形态 = 周一至周五 14:00-18:00 (本地时区).
+
 
 ```toml
 [[providers]]
@@ -378,12 +413,33 @@ kind = "pool"
 name = "智谱编码套餐池"
 members = ["glm-acc1", "glm-acc2"]    # 列表序即 failover 优先级
 cooldown_secs = 60                    # 兜底闹钟 (秒); 须写在 [providers.exhaust] 段头之前
+policy = "fefo"                       # 池调度 v2: 瓶颈窗口 FEFO (默认 sequential)
+                                       # 标量行同样须写在首个子表头之前
 
 # 可选: 耗尽信号 (三通道 OR). 省略整段 = 内置窗口限额默认表.
 [providers.exhaust]
 codes = ["1308", "1310"]              # 显式配置 = 替换默认 (重抄语义)
 # statuses = []                       # 默认即关闭
 # headers = []                        # 显式关闭 header 通道 (示例)
+
+# 可选: 成员配额遥测 (池调度 v2; 省略整段 = 全关)
+[providers.telemetry]
+enabled = true
+interval_secs = 180                   # 轮询周期基准 (秒); 连败指数退避
+# endpoint = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
+
+# 可选: 续窗 keep-alive (池调度 v2; 省略整段 = 全关)
+[providers.keep_alive]
+enabled = true
+model = "glm-5.3-flash"               # 1-token 重开窗请求 (廉价快回)
+delay_secs = 30                       # flush 后等待 ε (让自然流量先重开)
+
+# 可选: 峰时规避 (多倍计费窗口内推迟 kick)
+[providers.keep_alive.peak_avoidance]
+enabled = true
+days = ["mon", "tue", "wed", "thu", "fri"]
+start_hour = 14
+end_hour = 18
 ```
 
 **内置默认信号表** (省略 `[providers.exhaust]` 时生效; 语义域 = **订阅窗口限额耗尽**,

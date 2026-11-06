@@ -76,6 +76,28 @@ let
           headers = [ "anthropic-ratelimit-unified-5h-status=blocked" ];
         };
         cooldownSecs = 120;
+        # v2 池调度全量样例: policy + 遥测 + 续窗 (含峰时规避嵌套段).
+        policy = "fefo";
+        telemetry = {
+          enable = true;
+          intervalSecs = 120;
+          endpoint = "https://api.z.ai/api/monitor/usage/quota/limit";
+        };
+        keepAlive = {
+          enable = true;
+          model = "glm-4.5-flash";
+          maxTokens = 2;
+          delaySecs = 60;
+          peakAvoidance = {
+            enable = true;
+            days = [
+              "mon"
+              "tue"
+            ];
+            startHour = 10;
+            endHour = 12;
+          };
+        };
       };
     };
     secretsEntries = [
@@ -282,6 +304,74 @@ let
           pool = builtins.elemAt p 2;
         in
         !(pool ? exhaust) && !(pool ? cooldown_secs);
+    }
+    {
+      # v2 池调度 round-trip: policy 标量 + telemetry/keep_alive 段 + 峰时
+      # 规避嵌套段. nix 侧 enable → toml enabled 的命名映射在 render 层完成
+      # (惯例同顶层 provider/auth 的 enable 选项).
+      name = "pool v2: policy/telemetry/keep_alive/peak_avoidance round-trip";
+      ok =
+        byId.c-pool.policy == "fefo"
+        && byId.c-pool.telemetry.enabled == true
+        && byId.c-pool.telemetry.interval_secs == 120
+        && byId.c-pool.telemetry.endpoint == "https://api.z.ai/api/monitor/usage/quota/limit"
+        && byId.c-pool.keep_alive.enabled == true
+        && byId.c-pool.keep_alive.model == "glm-4.5-flash"
+        && byId.c-pool.keep_alive.max_tokens == 2
+        && byId.c-pool.keep_alive.delay_secs == 60
+        && byId.c-pool.keep_alive.peak_avoidance.enabled == true
+        &&
+          byId.c-pool.keep_alive.peak_avoidance.days == [
+            "mon"
+            "tue"
+          ]
+        && byId.c-pool.keep_alive.peak_avoidance.start_hour == 10
+        && byId.c-pool.keep_alive.peak_avoidance.end_hour == 12;
+    }
+    {
+      # v2 全省略 → 三段不渲染 (上游 serde default = 全关, 零行为变化).
+      name = "pool v2: 省略 policy/telemetry/keepAlive → 不渲染任何 v2 段";
+      ok =
+        let
+          t = providerToml "c-pool" {
+            policy = null;
+            telemetry = null;
+            keepAlive = null;
+          };
+          pool = builtins.elemAt ((builtins.fromTOML t).providers) 2;
+        in
+        !(pool ? policy) && !(pool ? telemetry) && !(pool ? keep_alive);
+    }
+    {
+      # v2 数据字段级省略: 只开 enable → interval_secs/endpoint 行省略
+      # (上游字段级 default), 段渲染 (与 exhaust 字段级三态同构).
+      name = "pool v2: telemetry 只开 enable → 数据字段省略行";
+      ok =
+        let
+          t = providerToml "c-pool" {
+            telemetry = {
+              enable = true;
+              intervalSecs = null;
+              endpoint = null;
+            };
+          };
+          tel = (builtins.elemAt ((builtins.fromTOML t).providers) 2).telemetry;
+        in
+        tel.enabled == true && !(tel ? interval_secs) && !(tel ? endpoint);
+    }
+    {
+      # v2 fail-fast: startHour >= endHour 对齐上游 validate.
+      name = "pool v2: peakAvoidance startHour ≥ endHour → throw";
+      ok = renderProviderFails "c-pool" {
+        keepAlive = {
+          enable = true;
+          peakAvoidance = {
+            enable = true;
+            startHour = 18;
+            endHour = 14;
+          };
+        };
+      };
     }
     {
       # 字段级三态 (M1): 只配 statuses → codes/headers 行省略 (上游字段级

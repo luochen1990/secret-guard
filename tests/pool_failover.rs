@@ -142,6 +142,9 @@ fn pool_provider(id: &str, members: &[&str], cooldown_secs: u64) -> Provider {
             members: members.iter().map(|s| s.to_string()).collect(),
             exhaust: ExhaustConfig::default(),
             cooldown_secs,
+            policy: Default::default(),
+            telemetry: Default::default(),
+            keep_alive: Default::default(),
         }),
     }
 }

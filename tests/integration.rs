@@ -164,6 +164,9 @@ fn pool_provider(id: &str, members: &[&str]) -> Provider {
             members: members.iter().map(|s| s.to_string()).collect(),
             exhaust: ExhaustConfig::default(),
             cooldown_secs: 60,
+            policy: Default::default(),
+            telemetry: Default::default(),
+            keep_alive: Default::default(),
         }),
         ..openai_provider(id, "https://ignored.invalid")
     }

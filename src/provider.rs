@@ -509,6 +509,193 @@ pub struct PoolProvider {
     /// now + cooldown (防探测风暴的下限也用它).
     #[serde(default = "default_pool_cooldown_secs")]
     pub cooldown_secs: u64,
+    /// 成员选择策略 (v2). 默认 `sequential` (现状兼容 — 列表序即优先级);
+    /// `fefo` = 瓶颈窗口 FEFO: 遥测可见的 eligible 成员按 "仍有余额的最长
+    /// 周期窗口" 的重置时刻升序 (越早重置越优先 — 易腐库存先出), 闹钟语义
+    /// 恒优先不变. 语义 SSOT: `crate::pool_telemetry` 头部.
+    #[serde(default)]
+    pub policy: PoolPolicy,
+    /// 成员配额遥测 ([providers.telemetry] 子表, 默认关 — 现有部署零行为
+    /// 变化). 周期逐成员调上游 monitor API, 结果供 FEFO 排序 / 续窗判定 /
+    /// WebUI 窗口表消费. 语义 SSOT: `crate::pool_telemetry` 头部.
+    #[serde(default)]
+    pub telemetry: PoolTelemetryConfig,
+    /// 续窗 keep-alive ([providers.keep_alive] 子表, 默认关). 使用锚定
+    /// (tumbling) 窗口下, 非活跃出口的成员窗口重置后无流量重开即冻结
+    /// (补货节奏停摆且永不补偿); 开启后检测到成员窗口已重置且无自然流量,
+    /// 在 flush + delay 后以该成员 key 发最小请求重开窗. 语义 SSOT:
+    /// `crate::pool_telemetry` 头部.
+    #[serde(default)]
+    pub keep_alive: PoolKeepAliveConfig,
+}
+
+/// pool 成员选择策略 (v2, bottleneck-window FEFO).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolPolicy {
+    /// 顺序 failover (默认, 现状兼容): 列表序即优先级 + 闹钟回归列表头
+    /// (POOL-1).
+    #[default]
+    Sequential,
+    /// 瓶颈窗口 FEFO: eligible 成员按 "仍有余额的最长周期窗口" 的重置时刻
+    /// 升序; 平手按列表序; 遥测缺失成员维持 sequential 语义兜底; 遥测
+    /// blocked (任一窗口 remaining ≤ 0) 成员垫底; 闹钟语义保留且恒优先.
+    Fefo,
+}
+
+/// serde default: `PoolTelemetryConfig::interval_secs` = 180s (monitor 轮询
+/// 周期基准; 实测 monitor API 免费且秒级返回, 2-5min 是设计文档推荐节奏).
+pub fn default_telemetry_interval_secs() -> u64 {
+    180
+}
+
+/// monitor API 端点默认值 (国内域; 国际域为 api.z.ai 同路径, 可配覆盖).
+pub const DEFAULT_MONITOR_ENDPOINT: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
+
+fn default_monitor_endpoint() -> String {
+    DEFAULT_MONITOR_ENDPOINT.to_string()
+}
+
+/// pool 成员配额遥测配置 ([providers.telemetry] 子表).
+///
+/// 默认全关闭 (`enabled = false`) — 现有部署零行为变化. 开启后 serve() 为
+/// 该 pool spawn 后台 worker (周期逐成员轮询 monitor API, 错峰顺序发起,
+/// 连续失败指数退避), 遥测结果存内存态 (`crate::pool_telemetry::PoolTelemetry`,
+/// 不持久化 — 真相在上游, 重启重新拉取).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolTelemetryConfig {
+    /// 总开关. false = 不轮询不参与 FEFO 排序 (fefo 退化为 sequential 兜底).
+    #[serde(default)]
+    pub enabled: bool,
+    /// 轮询周期 (秒). 每 worker 逐成员顺序发起 (错峰), 全部成员共用此基准.
+    #[serde(default = "default_telemetry_interval_secs")]
+    pub interval_secs: u64,
+    /// monitor API 端点. 默认智谱国内域; 鉴权口径 = 成员自身 api key 直传
+    /// Authorization 头 (**无 Bearer 前缀**, 与 chat 端点的 `Bearer <key>`
+    /// 不同 — 两端点鉴权口径不同是上游事实, 实证 SSOT 见 nixos 侧
+    /// zhipu-plan-keeper).
+    #[serde(default = "default_monitor_endpoint")]
+    pub endpoint: String,
+}
+
+impl Default for PoolTelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: default_telemetry_interval_secs(),
+            endpoint: default_monitor_endpoint(),
+        }
+    }
+}
+
+/// serde default: `PoolKeepAliveConfig::model` (1-token 续窗请求用的 flash
+/// 档模型 — 廉价快回, 唯一目的是重开窗口不是产出内容).
+pub fn default_keep_alive_model() -> String {
+    "glm-5.3-flash".to_string()
+}
+
+/// serde default: `PoolKeepAliveConfig::delay_secs` (flush 后等待 ε — 让自然
+/// 流量先重开窗, 避免不必要的 kick).
+pub fn default_keep_alive_delay_secs() -> u64 {
+    30
+}
+
+/// 续窗 keep-alive 配置 ([providers.keep_alive] 子表).
+///
+/// 默认关闭. 开启语义 (P3 续窗原则, 设计 SSOT = nixos 仓
+/// docs/llm-plan-scheduling.md): 成员窗口已重置 (遥测 nextResetTime / 耗尽
+/// 闹钟 until) 且该成员非当前活跃出口 (自然无流量重开窗 → 将冻结), 在
+/// flush + delay 后以该成员 key 发最小 chat 请求重开窗; 峰时规避可配;
+/// 请求失败随下一轮重试, 不 crash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolKeepAliveConfig {
+    /// 总开关.
+    #[serde(default)]
+    pub enabled: bool,
+    /// kick 请求的模型 (OpenAI chat 形态, 发往成员自身的 OpenAI 协议端点).
+    #[serde(default = "default_keep_alive_model")]
+    pub model: String,
+    /// kick 请求的 max_tokens (1 = 最小请求).
+    #[serde(default = "default_keep_alive_max_tokens")]
+    pub max_tokens: u32,
+    /// flush 后的等待 ε (秒).
+    #[serde(default = "default_keep_alive_delay_secs")]
+    pub delay_secs: u64,
+    /// 峰时规避 (多倍计费窗口内推迟 kick).
+    #[serde(default)]
+    pub peak_avoidance: PeakAvoidanceConfig,
+}
+
+fn default_keep_alive_max_tokens() -> u32 {
+    1
+}
+
+impl Default for PoolKeepAliveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: default_keep_alive_model(),
+            max_tokens: default_keep_alive_max_tokens(),
+            delay_secs: default_keep_alive_delay_secs(),
+            peak_avoidance: PeakAvoidanceConfig::default(),
+        }
+    }
+}
+
+/// 峰时规避窗口 (本地时区). 默认 mon-fri 14:00-18:00 (智谱多倍计费峰时).
+fn default_peak_days() -> Vec<PeakDay> {
+    use PeakDay::*;
+    vec![Mon, Tue, Wed, Thu, Fri]
+}
+
+fn default_peak_start_hour() -> u8 {
+    14
+}
+
+fn default_peak_end_hour() -> u8 {
+    18
+}
+
+/// 峰时规避配置. 峰时 = days 集合内的星期 × [start_hour, end_hour) 小时窗
+/// (end_hour = 24 合法, 表示到午夜); 空 days = 永不峰时.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeakAvoidanceConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 峰时星期集合.
+    #[serde(default = "default_peak_days")]
+    pub days: Vec<PeakDay>,
+    /// 峰时起始小时 (含).
+    #[serde(default = "default_peak_start_hour")]
+    pub start_hour: u8,
+    /// 峰时结束小时 (不含, 24 = 到午夜).
+    #[serde(default = "default_peak_end_hour")]
+    pub end_hour: u8,
+}
+
+impl Default for PeakAvoidanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            days: default_peak_days(),
+            start_hour: default_peak_start_hour(),
+            end_hour: default_peak_end_hour(),
+        }
+    }
+}
+
+/// 峰时星期 (serde lowercase 三字缩写: "mon".."sun", 与 chrono::Weekday 的
+/// 数值映射见 `pool_telemetry::weekday_of`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeakDay {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
 }
 
 /// 耗尽信号配置 (三通道 OR, 空通道 = 关闭). 匹配语义与恢复时刻解析的
@@ -829,6 +1016,34 @@ impl DynamicEntry for Provider {
                 // 重复成员不拒绝: 同一 provider 占两个 slot, 各有独立的闹钟
                 // 生命, 行为无歧义 (与 Router 平行路由边先例一致).
                 //
+                // v2 配置卫生 (遥测/续窗): interval/max_tokens 拒 0 (忙循环/
+                // 无意义请求), 峰时窗拒 start >= end (空窗或全峰语义不清),
+                // keep_alive.enable 时 model 拒空 (kick 请求无法构造).
+                if p.telemetry.interval_secs == 0 {
+                    return Err(format!(
+                        "provider {} telemetry.interval_secs must be >= 1",
+                        self.id
+                    ));
+                }
+                if p.keep_alive.enabled && p.keep_alive.model.trim().is_empty() {
+                    return Err(format!(
+                        "provider {} keep_alive.model must not be empty when keep_alive is enabled",
+                        self.id
+                    ));
+                }
+                if p.keep_alive.max_tokens == 0 {
+                    return Err(format!(
+                        "provider {} keep_alive.max_tokens must be >= 1",
+                        self.id
+                    ));
+                }
+                let pa = &p.keep_alive.peak_avoidance;
+                if pa.start_hour >= pa.end_hour || pa.end_hour > 24 {
+                    return Err(format!(
+                        "provider {} keep_alive.peak_avoidance requires 0 <= start_hour < end_hour <= 24",
+                        self.id
+                    ));
+                }
                 // 配置期 lint (WARN 不 reject, 仿 `MockStrategy::lint_candidate_space`
                 // 先例): 畸形 header 规则在检测器里被 ROB 静默跳过, 此处让手滑在
                 // 写入时可见。validate 是所有 entry 进入系统的公共 choke point
@@ -949,6 +1164,9 @@ pub enum EffectiveProviderKind {
         members: Vec<String>,
         exhaust: ExhaustConfig,
         cooldown_secs: u64,
+        policy: PoolPolicy,
+        telemetry: PoolTelemetryConfig,
+        keep_alive: PoolKeepAliveConfig,
     },
 }
 
@@ -976,6 +1194,9 @@ impl From<Provider> for ProviderMasked {
                 members: p.members,
                 exhaust: p.exhaust,
                 cooldown_secs: p.cooldown_secs,
+                policy: p.policy,
+                telemetry: p.telemetry,
+                keep_alive: p.keep_alive,
             },
         };
         Self {
@@ -3487,6 +3708,9 @@ mod tests {
                 members: members.iter().map(|s| s.to_string()).collect(),
                 exhaust: ExhaustConfig::default(),
                 cooldown_secs: default_pool_cooldown_secs(),
+                policy: Default::default(),
+                telemetry: Default::default(),
+                keep_alive: Default::default(),
             }),
         }
     }
@@ -3630,6 +3854,9 @@ mod tests {
                 members: vec!["a".into()],
                 exhaust: dirty,
                 cooldown_secs: default_pool_cooldown_secs(),
+                policy: Default::default(),
+                telemetry: Default::default(),
+                keep_alive: Default::default(),
             }),
         };
         assert!(prov.validate().is_ok());

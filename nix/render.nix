@@ -15,6 +15,7 @@
 #     + router: routes[] (model_pattern / target / upstream_model? / priority?,
 #       省略 = 透传 / 该路由禁用)
 #     + pool: members[] (Direct provider id) / cooldown_secs? (省略 = 60) /
+#       policy? ("sequential"|"fefo", 省略 = sequential) /
 #       [providers.exhaust] (字段级三态: 字段 null = 省略行 = 上游 serde
 #       字段级 default (内置表/关闭); 字段 [] = 显式关闭该通道; 非空 = 替换.
 #       省略整段 = 上游内置窗口限额默认表)
@@ -77,7 +78,18 @@
   #            | kind == "pool": members = [str],
   #                              exhaust ? { statuses = [int]; codes = [str];
   #                                           headers = [str]; } | null,
-  #                              cooldownSecs ? int | null } }
+  #                              cooldownSecs ? int | null,
+  #                              policy ? "sequential" | "fefo" | null,
+  #                              telemetry ? { enable, intervalSecs ? int|null,
+  #                                             endpoint ? str|null } | null,
+  #                              keepAlive ? { enable, model ? str|null,
+  #                                             maxTokens ? int|null,
+  #                                             delaySecs ? int|null,
+  #                                             peakAvoidance ? { enable,
+  #                                               days ? [str]|null,
+  #                                               startHour ? int|null,
+  #                                               endHour ? int|null } | null
+  #                                             } | null } }
   providers,
   # [server] 上游超时四项: null = 全默认 → 不渲染 (serde default 兜底); 否则
   # { connectTimeoutSecs, responseHeaderTimeoutSecs,
@@ -335,11 +347,55 @@ let
           ++ exhaustField (xs: "codes = ${qStrList xs}") p.exhaust.codes
           ++ exhaustField (xs: "headers = ${qStrList xs}") p.exhaust.headers
         );
+        # v2 池调度: [providers.telemetry] / [providers.keep_alive] 段 (同
+        # exhaust 的字段级三态 — enable 是 bool 非 nullOr, 开段即渲染; 数据
+        # 字段 null 省略 = 上游 serde default). 峰时规避嵌套段
+        # [providers.keep_alive.peak_avoidance] 须在 keep_alive 所有标量行
+        # 之后 (TOML 表段头后的键归属该子表).
+        tel = p.telemetry or null;
+        telLines = lib.optionals (tel != null) (
+          [
+            ""
+            "[providers.telemetry]"
+            "enabled = ${lib.boolToString tel.enable}"
+          ]
+          ++ lib.optional (tel.intervalSecs != null) "interval_secs = ${toString tel.intervalSecs}"
+          ++ lib.optional (tel.endpoint != null) "endpoint = ${q tel.endpoint}"
+        );
+        ka = p.keepAlive or null;
+        peak = if ka == null then null else ka.peakAvoidance or null;
+        peakOk =
+          peak == null
+          || (peak.startHour or null) == null
+          || (peak.endHour or null) == null
+          || peak.startHour < peak.endHour;
+        kaLines = lib.optionals (ka != null) (
+          [
+            ""
+            "[providers.keep_alive]"
+            "enabled = ${lib.boolToString ka.enable}"
+          ]
+          ++ lib.optional (ka.model != null) "model = ${q ka.model}"
+          ++ lib.optional (ka.maxTokens != null) "max_tokens = ${toString ka.maxTokens}"
+          ++ lib.optional (ka.delaySecs != null) "delay_secs = ${toString ka.delaySecs}"
+          ++ lib.optionals (peak != null) (
+            [
+              ""
+              "[providers.keep_alive.peak_avoidance]"
+              "enabled = ${lib.boolToString peak.enable}"
+            ]
+            ++ lib.optional (peak.days != null) "days = ${qStrList peak.days}"
+            ++ lib.optional (peak.startHour != null) "start_hour = ${toString peak.startHour}"
+            ++ lib.optional (peak.endHour != null) "end_hour = ${toString peak.endHour}"
+          )
+        );
       in
       if (p.members or [ ]) == [ ] then
         throw "secret-guard render: pool provider '${id}' members 为空 (上游 validate 拒绝空成员表)"
       else if badMembers != [ ] then
         throw "secret-guard render: pool provider '${id}' 的 member id 非法 (须 1..=64, 首字符字母数字, 其余 [A-Za-z0-9_-]): ${toString badMembers}"
+      else if !peakOk then
+        throw "secret-guard render: pool provider '${id}' keepAlive.peakAvoidance 须 startHour < endHour (对齐上游 validate)"
       else if
         (p.endpoints or [ ]) != [ ]
         || (p.apiKeyFile or null) != null
@@ -348,8 +404,9 @@ let
       then
         throw "secret-guard render: pool provider '${id}' 不该有 endpoints/apiKey/apiKeyFile/routes (其他分支专属字段, 上游 sum type 下不存在)"
       else
-        # cooldown_secs 行必须在 [providers.exhaust] 段头之前 (TOML 表段后的
-        # 键归属该子表); 省略 = 上游 serde default 60.
+        # 标量行 (kind/members/cooldown_secs/policy/enabled) 必须在第一个
+        # 子表头 [providers.exhaust] 之前 (TOML 表段后的键归属该子表);
+        # cooldown_secs/policy 省略 = 上游 serde default.
         lib.concatStringsSep "\n" (
           [ (providerHead id p) ]
           ++ [
@@ -357,8 +414,11 @@ let
             "members = ${qStrList p.members}"
           ]
           ++ lib.optional ((p.cooldownSecs or null) != null) "cooldown_secs = ${toString p.cooldownSecs}"
+          ++ lib.optional ((p.policy or null) != null) "policy = \"${p.policy}\""
           ++ [ "enabled = ${lib.boolToString (p.enable or true)}" ]
           ++ exhaustLines
+          ++ telLines
+          ++ kaLines
         )
     else
       throw "secret-guard render: provider '${id}' kind 非法: ${toString p.kind}";

@@ -534,6 +534,10 @@ const KNOWN_FIELDS: &[(&str, &[&str])] = &[
             "members",
             "exhaust",
             "cooldown_secs",
+            // v2 池调度 (FEFO/遥测/续窗; 子表字段见各自子清单)
+            "policy",
+            "telemetry",
+            "keep_alive",
         ],
     ),
     // Direct 构造的端点 entry ([[providers.endpoints]], multi-endpoint)
@@ -548,6 +552,27 @@ const KNOWN_FIELDS: &[(&str, &[&str])] = &[
     ),
     // Pool 构造的耗尽信号 (providers[i].exhaust; 字段级替换语义见 ExhaustConfig)
     ("providers.exhaust", &["statuses", "codes", "headers"]),
+    // Pool v2 成员配额遥测 (providers[i].telemetry, 默认关)
+    (
+        "providers.telemetry",
+        &["enabled", "interval_secs", "endpoint"],
+    ),
+    // Pool v2 续窗 keep-alive (providers[i].keep_alive, 默认关)
+    (
+        "providers.keep_alive",
+        &[
+            "enabled",
+            "model",
+            "max_tokens",
+            "delay_secs",
+            "peak_avoidance",
+        ],
+    ),
+    // 续窗峰时规避 (providers[i].keep_alive.peak_avoidance)
+    (
+        "providers.keep_alive.peak_avoidance",
+        &["enabled", "days", "start_hour", "end_hour"],
+    ),
     // Config::secrets (SecretsConfig) — 表级仅 entries 一个键
     ("secrets", &["entries"]),
     // SecretEntry ([[secrets.entries]])
@@ -1698,6 +1723,9 @@ fn serialized_full_sample_paths() -> Vec<String> {
                     members: vec!["sample".into()],
                     exhaust: crate::provider::ExhaustConfig::default(),
                     cooldown_secs: 60,
+                    policy: Default::default(),
+                    telemetry: Default::default(),
+                    keep_alive: Default::default(),
                 }),
             },
         ],

@@ -137,6 +137,9 @@ fn pool_provider(id: &str, members: Vec<String>) -> Provider {
             members,
             exhaust: Default::default(),
             cooldown_secs: 60,
+            policy: Default::default(),
+            telemetry: Default::default(),
+            keep_alive: Default::default(),
         }),
     }
 }
