@@ -536,6 +536,17 @@ pub async fn serve(
         shutdown: shutdown_rx,
     };
 
+    // v2 池调度 worker (POOL-7/8): supervisor 为启用了任一 v2 特性 (telemetry /
+    // keep_alive) 的 pool 保障一个后台 worker (轮询 monitor + 续窗 kick, 语义
+    // SSOT = `crate::pool_telemetry` 头部). 全部 pool 未启用时零 task 零行为
+    // 变化; worker 共享 proxy 的 client / 配置表 / 状态机 / shutdown 通道.
+    crate::pool_telemetry::spawn_pool_workers(
+        proxy.providers.clone(),
+        proxy.pools.clone(),
+        proxy.upstream.clone(),
+        proxy.shutdown.clone(),
+    );
+
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()
         .with_context(|| format!("invalid listen address {host}:{port}"))?;
