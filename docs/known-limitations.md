@@ -66,6 +66,9 @@
 - **pool 成员 missing/disabled 在解析时跳过, 无持久标记**: resolve_route 对 missing/disabled 候选**跳过但不写状态机** (配置可用性不进耗尽闹钟 — GET /models 的可解析性探针复用同一解析路径, 无持久副作用); 成员重新启用/补建后下一次解析即自动回归列表头, 无需 reset / 重启。
 - **pool 耗尽检测不覆盖流式 2xx 的 mid-stream SSE 错误事件**: 检测挂在 "上游错误响应 (4xx/5xx, body 已缓冲)" 的位置, `PoolWatch` 对 2xx 直接短路 — 假设: 智谱/Claude 撞窗在 HTTP 层拒绝 (429 + 错误信封), 不在 SSE 流中 (假设声明见 `pool.rs::detect_and_mark`)。若某上游改为在 2xx SSE 流内报告窗口耗尽, 该信号不可见 (成员不会被标记, 不切换)。
 - **pool 内置默认信号表是发布时点快照**: 常量 `DEFAULT_WINDOW_EXHAUST_CODES/HEADERS` 编译进二进制 (智谱 1308/1310 + Claude unified headers), 各家可能新增/变更窗口限额错误码 — 网关不感知, 表现为该信号下不切换成员。用户可经 `[providers.exhaust]` 自行补码 (字段级替换语义, opt-in 姿势清单见 `docs/configuration.md`)。
+- **池调度 v2: 动态 pool 的 worker 发现有 ~30s 延迟**: supervisor (`spawn_pool_workers`) 每 30s 重扫 effective 快照 — WebUI 动态新建/开启 telemetry/keep_alive 的 pool 在一个扫描周期内获得 worker; worker 一旦 spawn 不退出 (pool 消失时休眠等待), task 数量以出现过的 pool 数为上界。
+- **池调度 v2: kick 请求假设 OpenAI chat 形态端点**: `fire_kick` 发往成员首个 OpenAI 协议端点 (无则首端点) 的 `/chat/completions` — 面向智谱套餐池场景; 其他协议族成员的 kick 可能 404, 走 60s 重试循环不影响转发面 (keep-alive 是旁路增强, 非转发链组件)。
+- **池调度 v2: monitor 信封的 "从未使用账号" 形态未实证**: 解析按防御设计 (判不出 → None 轮询失败; success + 空 limits → 冻结证据), 实际形态可能是 nextResetTime 过期/缺失而非空数组 — 两者都落 NoData/FrozenUsable 桶, 行为面收敛但展示细节可能偏离。
 
 ## privacy-scan (隐私旁路扫描, #257 S0.5)
 

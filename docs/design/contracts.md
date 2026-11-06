@@ -74,7 +74,7 @@
 | `VIEW-*` | 视图正确性机制 (跨域) | (新增) | 根 `AGENTS.md` "视图正确性确保机制" |
 | `UI-*` | WebUI 渲染 (域 C) | I1→UI-1, I2→UI-2, I3→UI-3, I4→UI-6 (selectedRound 子属性), I5→UI-6 | 根 `AGENTS.md` "前端不变量" |
 | `USAGE-*` | 模型用量统计 (域 B, usage-stats) | (新增) | `docs/design/usage-stats.md` + `src/usage/` 头部 |
-| `POOL-*` | 套餐池 failover (域 A, Pool Provider) | (新增) | `src/pool.rs` 头部 + `src/provider.rs` (PoolProvider / resolve_route Pool 跳) + `tests/pool_failover.rs` |
+| `POOL-*` | 套餐池 failover + 池调度 v2 (FEFO/遥测/续窗) (域 A, Pool Provider) | POOL-1..6 已授权; POOL-7/8 待授权 | `src/pool.rs` 头部 + `src/pool_telemetry.rs` 头部 (v2) + `src/provider.rs` (PoolProvider / resolve_route Pool 跳) + `tests/pool_failover.rs` + `tests/pool_fefo.rs` (v2) |
 | `PRIV-*` | 隐私旁路扫描 (跨域, PrivacyScan) | (新增, #361 收编) | `src/privacy.rs` 头部 (五条红线) + `tests/integration.rs` |
 
 **编号稳定性**: 契约编号一经分配**永不变更** (即使内容演进). 删除契约时编号作废不重用.
@@ -1775,6 +1775,62 @@ chars (char boundary 安全); 其余事件字段为受控类型, 天然无 secre
 - `prop_pool_config_validation`: validate 拒绝空 members / 自环 / 非法成员 id. 🔁→`validate_pool_rejects_empty_members_self_ref_and_bad_ids` (`src/provider.rs`)
 - `prop_pool_malformed_header_rules_linted`: 畸形 header 规则被 lint 捕获 (干净条目不报, 空白条目跳过). 🔁→`exhaust_lint_flags_malformed_header_rules_only` (`src/provider.rs`)
 
+### POOL-7 成员配额遥测 + 瓶颈窗口 FEFO (v2)
+
+> 状态: **待人工授权** (2026-11-06 登记, 同 POOL-1..6 的 2026-09-19 起草先例). 语义 SSOT
+> = `src/pool_telemetry.rs` 头部; 配置面见 `docs/configuration.md` "池调度 v2" 节.
+
+**陈述**: `policy = "fefo"` (默认 `sequential`, 现状兼容 — 零行为变化) 的 pool 在
+`active_members` 候选 (列表序) 上按遥测重排: eligible 成员按 **"仍有余额的最长周期
+窗口" (瓶颈窗) 的重置时刻升序** (易腐库存先出, 一条规则覆盖 lite FEFO / 周限储备 /
+临周重置收割三形态). 分桶序 (Ord): `Keyed(重置时刻ms)` < `FrozenUsable` (新鲜但零窗口)
+< `NoData` (无遥测且无有效锚点 — sequential 列表序兜底) < `Blocked` (任一窗口
+remaining ≤ 0 — 垫底但**保留候选**, 防陈旧遥测误 503); 平手 = 列表序 (稳定排序).
+**闹钟语义恒优先** (POOL-1 不变): 重排只作用于无闹钟候选的相对次序.
+
+遥测来源 (内存态不持久化, 真相在上游): 后台 worker 周期逐成员调 monitor API —
+错峰顺序发起, 连败指数退避 `interval × 2^min(streak, 4)` (上限 16×), 新鲜度界
+`TELEMETRY_STALE_AFTER = 600s` 固定 (排序消费点不持 interval 配置). 信封解析
+(ROB-* 零 panic): `success == true` 权威; `data.limits[]` 只取 `TOKENS_LIMIT` /
+`CREDIT_LIMIT`; `unit` 毫秒表 3=小时 / 6=周 (1=天防御项); `limit = usage + remaining`;
+判不出 → None (轮询失败, 不当冻结证据 — 网络抖动不触发 kick 误判); success + 空
+limits → `Some(vec![])` (冻结证据). 鉴权口径: 成员裸 api key 直传 Authorization 头
+**无 Bearer 前缀** (monitor 与 chat 端点口径不同是上游实证事实).
+
+**Properties**:
+- `prop_pool_monitor_envelope_parse`: 信封解析 golden 形态 (双窗 + MCP 忽略 + limit 派生 + 冻结空集 + 判不出 None + 条目级防御跳过) 与任意字节零 panic. 🔁→`monitor_envelope_golden_shapes` + `monitor_parse_arbitrary_bytes_never_panics` (`src/pool_telemetry.rs`)
+- `prop_pool_fefo_bottleneck_order`: 排序矩阵 — 瓶颈窗重置升序 (周/时混合取最长窗键) / 平手列表序 / 遥测缺失 sequential 兜底 / blocked 垫底保留 (负 remaining 同) / frozen 介于 keyed 与 nodata / 陈旧遥测锚点降级 (见 POOL-8). 🔁→`fefo_rank_by_longest_window_reset_asc` + `fefo_tie_list_order` + `fefo_missing_telemetry_falls_back_sequential` + `fefo_blocked_members_sort_last` + `fefo_frozen_member_between_keyed_and_nodata` + `fefo_stale_telemetry_degrades_to_anchor_estimate` (`src/pool_telemetry.rs`)
+- `prop_pool_fefo_end_to_end`: dispatch 集成 — fefo 路由到最早重置成员 / 遥测 blocked 头部成员被跳过 (不 503) / sequential 忽略遥测序 (现状兼容). 🔁→`fefo_policy_routes_to_earliest_reset_member` + `fefo_policy_skips_telemetry_blocked_member` + `sequential_policy_ignores_telemetry_order` (`tests/pool_fefo.rs`)
+- `prop_pool_poll_backoff`: 连败退避 (streak 0=base, 3=8×, 10 封顶 16×) + 成功清零. 🔁→`poll_backoff_on_consecutive_failures` (`src/pool_telemetry.rs`)
+
+### POOL-8 本地锚点降级 + 续窗 keep-alive (v2)
+
+> 状态: **待人工授权** (2026-11-06 登记, 同上). 语义 SSOT = `src/pool_telemetry.rs` 头部
+> "降级链" 节.
+
+**陈述**: 遥测不可用 (过期/从未成功) 时 FEFO 键退化为**本地锚点估计** = 窗口锚定时刻 +
+窗口时长, 且估计仍在未来才有效 (已过 = 窗口已滚动且无观察点, 键不可信 → NoData).
+锚点来源三点: ① 遥测成功 → 瓶颈窗 `nextReset − len` (最精确); ② 1308/1310 耗尽事件的
+`next_flush_time` 精确闹钟 (POOL-3) → flush 墙钟 (兜底闹钟近似同 — documented
+approximation); ③ 成员被解析为出口 (`note_member_used` dispatch 挂接) → 无锚点/锚点
+过期时以本次出口时刻重锚. **闹钟恒精确优先** (状态机一等公民, POOL-3 不变).
+
+续窗 keep-alive (`keep_alive.enabled`, 默认关): 使用锚定 (tumbling) 窗口下, 非活跃
+出口的成员窗口重置后无流量重开即冻结 (补货节奏停摆且永不补偿). worker 在 flush + ε
+(`delay_secs`, 默认 30s) 后判定并 kick (chat completions 1-token 请求, 成员自身的
+OpenAI 协议端点, 默认 `glm-5.3-flash`). **判定序** (决策纯函数): 窗口已运行 (新鲜遥测
+有未来重置) > 自然流量已重开 (`last_used ≥ from_reset`) / 头部候选 > 峰时推迟 > 发送;
+判不出偏 kick (误 kick 无害 — 1-token flash 请求; 漏 kick 损失补货节奏). 峰时规避
+(本地时区, 默认 mon-fri `[14, 18)` 小时窗): 峰内 kick 推迟到下一个峰外时刻 (逐小时
+前进, 全峰病态配置退化为 +168h 上界); kick 失败随下一轮重试 (`KICK_RETRY = 60s`),
+永不 crash (ROB-*).
+
+**Properties**:
+- `prop_pool_anchor_estimate`: 锚点三点派生 — 遥测 (nextReset−len, 学习 len) / 精确闹钟 (权威覆盖, len 保留) / note_used (冷启动锚定 + 未过期保留 + 过期重锚). 🔁→`anchor_estimate_from_telemetry_and_flush_and_use` (`src/pool_telemetry.rs`)
+- `prop_pool_keepalive_peak`: 峰时边界 (13:59 峰外 / 14:00 峰内 / 17:59 峰内 / 18:00 峰外 / 周末不峰 / 关闭与空 days 恒峰外) + next_non_peak (峰内逐小时前进, 全峰病态上界). 🔁→`keepalive_peak_boundaries_and_next_non_peak` (`src/pool_telemetry.rs`)
+- `prop_pool_keepalive_decision`: 判定矩阵 — SkipWindowRunning > SkipTraffic (自然流量 / head) > DeferPeak (全峰 cfg 恒峰内) > Fire (无遥测偏 kick); 冻结形态 (新鲜且零未来窗口) 不触发 SkipWindowRunning. 🔁→`keepalive_decision_matrix` (`src/pool_telemetry.rs`)
+- `prop_pool_member_view`: WebUI 观察面 — 四态 (eligible/blocked/frozen/no_telemetry) + 瓶颈窗标记 + used% 派生. 🔁→`member_view_states_and_bottleneck_flag` + `member_status_telemetry_view_and_head_under_fefo` (`src/pool_telemetry.rs` / `src/pool.rs`)
+
 ---
 
 ## 13. PRIV: 隐私旁路扫描 (PrivacyScan)
@@ -1838,6 +1894,7 @@ capture/submit 均为 no-op, 转发热路径与无本模块时逐字节一致. o
 
 | 日期 | 契约 ID | 调整 | 原因 |
 |---|---|---|---|
+| 2026-11-06 | POOL-7 + POOL-8 (新增, 待人工授权) | 新增池调度 v2 契约: POOL-7 成员配额遥测 + 瓶颈窗口 FEFO (policy="fefo" — eligible 成员按 "仍有余额的最长周期窗口" 重置时刻升序, 分桶 Keyed < FrozenUsable < NoData < Blocked, 闹钟恒优先, sequential 默认零行为变化; monitor 信封解析 + 错峰轮询 + 连败退避, 内存态) / POOL-8 本地锚点降级 + 续窗 keep-alive (锚点三点: 遥测 nextReset−len / 精确闹钟 flush / 出口重锚; kick 判定序 窗口运行 > 自然流量/head > 峰时 > 发送, 判不出偏 kick; 峰时规避默认 mon-fri 14-18; 默认全关). 全部 property 挂新测试 (`src/pool_telemetry.rs` 13 条 / `src/pool.rs` 2 条 / `tests/pool_fefo.rs` 3 条), 标注 🔁. **待人工授权** (登记后实施, 同 POOL-1..6 的 2026-09-19 起草先例) | 池调度 v2 特性 (设计 SSOT = nixos 仓 `docs/llm-plan-scheduling.md` Phase 2 规格草图; monitor API 信封/鉴权口径实证 = zhipu-plan-keeper / zhipu-quota 插件): 多套餐池在 lite 5h 窗与周限并存时, 列表序 failover 会把流量持续打向窗口结构最差的成员 (周限重置前整段浪费 lite 补货) — FEFO 用遥测把 "最易腐" 的窗口优先用掉; tumbling 窗口冻结 (重置后无流量重开永不补偿) 需要主动续窗 |
 | 2026-09-23 | FWD-4 | **超时职责分工重构 (默认值变更, 用户授权)**: 应用层超时三档 (响应头流式档 60s / 响应头非流式档 300s / stream_idle 120s) 默认统一放宽为 **3600s 防挂兜底** — 角色从 "正常时长上界" 归位为 "保证 record 最终有终态"; 连接活性的精确检测归 TCP keepalive (`build_upstream_client` 显式钉住 reqwest 0.12.28 默认参数, 亚分钟级 ~45s 判死 → 502; 注: reqwest 0.12.x 默认已开启 keepalive, 钉住是防升级漂移), 应用层超时只兜 "进程活但死锁" 残余. 分档语义与 Properties 清单零变更. FWD-4 正文新增 "超时职责分工" 段 | 用户授权裁决 (会话 2026-09-23): 误杀合法慢请求 (深度思考 / 大上下文 prefill / relay 伪流式 / 思考期静默) 代价 = 3 倍账单 (上游已付 + 零产出 + 重试重付), 远大于晚报 504; "连接活着但无数据" 不构成 hang 证据. 事故记录: 流式档 60s (2026-09-23 会话), 非流式档 300s (#175, agent-service#130 重试风暴) |
 | 2026-09-20 | FWD-5 + FWD-7 | **multi-endpoint 契约增补** (Direct Provider 多协议端点特性, T2): FWD-5 陈述新增端点选择语义 — Direct 条目 `endpoints` 有序数组 (每协议至多一条, validate 强制), dispatch 经 `select_endpoint(ingress)` 选端点 (精确匹配 → 同协议; 无匹配 → 首端点跨协议翻译 D2; 空 → 503), egress 协议 = 选定端点协议; 新增 property `prop_endpoint_selection_membership_and_exactness`. FWD-7 上游清单缓存键控 per-Direct-provider → **per-(provider, 选定端点 egress 协议)** (不同 ingress 入口各自缓存各自清单), fetch 措辞 "按目标 provider 自身 protocol" → "与 dispatch 同一 `select_endpoint(ingress)` 语义, 按选定端点的 egress 协议" (单端点配置下两者等价, 行为零变化); 新增 2 条 property (`prop_router_models_cache_keyed_by_egress_protocol` / `prop_router_models_fetch_selects_endpoint_by_ingress`) | 特性设计已获用户确认 (D1-D3 裁决, 2026-09-20, 特性设计文档 §8 增补点清单): 同一上游多协议兼容端点已是行业标配 (智谱/Kimi/DeepSeek); 裸 id 键控会让 /a 入口串台 /o 入口的清单 — 广告的模型未必能被该入口的服务端点提供 |
 | 2026-09-19 | FWD-7 (N3/N4) | 上游清单 fetch 路径从固定 `/v1/models` 改为 **common_uri 候选序懒回退**: `GET {base_url}{common_uri}/models`, 候选序 = `DirectProvider.common_uri` (detect 固化的布局断言, 新增字段: `"/v1"` 裸根 / `""` 版本前缀已含 / 任意 `/` 开头自定义前缀 / None 未探测) > 缓存条目新增字段 `common_uri_hit` (运行时发现) > 默认序 `["/v1", ""]`; **仅 404|405 触发下一候选** (鉴权/连通/parse 失败立即终止), 命中值记进 `common_uri_hit` 供下轮 fast path. **待人工授权** (登记后实施, 同 POOL-1..6 先例) | 智谱 GLM coding plan 实测: base=`.../api/coding/paas/v4` 时 `base + /v1/models` 404 而 `base + /models` 200 — 固定路径假设对 "版本前缀已含" 布局 (智谱/DeepSeek/Moonshot 等国产系) 不成立, router /models 合并清单对这类 provider 恒空. common_uri 不影响转发 (FWD-1: 转发 rest 原样流过), 仅作用于 secret-guard 自建请求 |
