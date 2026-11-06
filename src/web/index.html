@@ -735,6 +735,9 @@
     .pm-dot.pm-on { color: var(--ok); }
     .pm-dot.pm-wait { color: var(--warn); }
     .pm-cur { color: var(--accent); font-weight: 700; }
+    /* v2 池调度遥测徽章: 窗口摘要 (瓶颈 ▣ 前置) / 冻结 ❄ / 遥测耗尽 ✕ */
+    .pm-win { color: var(--fg-muted); font-size: 11px; white-space: nowrap; }
+    .pm-win.pm-bn { color: var(--accent); font-weight: 600; }
     /* Detect 协议探测结果区 (per 端点行内, .ep-probe-result — 状态行 / note hint /
        模型 chips), 清空后由 :empty 折叠 (不残留空行). 容器用 grid 而非 flex column:
        单列隐式行堆叠等价, 且全局 .hint { flex: 1 } 对 grid item 天然无效, 免去中和
@@ -2940,6 +2943,12 @@
         'prov.exhaustedState': 'exhausted',
         'prov.untilTime': 'until {t}',
         'prov.resumeSecs': '{n}s',
+        // ── v2 池调度遥测徽章 ──
+        'prov.telFrozenTip': 'frozen: fresh telemetry shows no upcoming window reset (window not re-opened)',
+        'prov.telBlockedTip': 'telemetry shows a window with no remaining quota',
+        'prov.winBottleneckTip': 'bottleneck window — longest window with remaining quota (FEFO ranking key)',
+        'prov.winTip': '{len} window · used {used}/{limit} ({pct}%) · remaining {rem} · resets in {rel}',
+        'prov.telNoneState': 'no telemetry',
         'prov.disabledPrefix': '(disabled) ',
         // ── Models 预览 ──
         'models.btn': 'Models',
@@ -3447,6 +3456,12 @@
         'prov.exhaustedState': '已耗尽',
         'prov.untilTime': '至 {t}',
         'prov.resumeSecs': '{n}秒',
+        // ── v2 池调度遥测徽章 ──
+        'prov.telFrozenTip': '冻结: 新鲜遥测无未来重置窗口 (窗口未重开)',
+        'prov.telBlockedTip': '遥测显示存在余量为 0 的窗口',
+        'prov.winBottleneckTip': '瓶颈窗口 — 仍有余额的最长周期窗口 (FEFO 排序键)',
+        'prov.winTip': '{len} 窗口 · 已用 {used}/{limit} ({pct}%) · 剩余 {rem} · {rel} 后重置',
+        'prov.telNoneState': '无遥测',
         'prov.disabledPrefix': '(已禁用) ',
         // ── Models 预览 ──
         'models.btn': '模型',
@@ -7476,15 +7491,68 @@
     const POOL_SUMMARY_MAX = 2;
     const POOL_PILL_TIP = () => t('prov.poolTip');
 
+    // v2 遥测徽章的时间格式化 (技术格式, 不进 i18n — 与配置字段对应):
+    // fmtDur: 窗口时长 (18000s → "5h", 604800s → "1w");
+    // fmtRel: 距重置剩余秒 → 人话 ("2h10m" / "3d4h" / "45s"), 过期窗口为 0。
+    function fmtPoolDur(secs) {
+      if (secs == null) return '?';
+      if (secs % 604800 === 0) return `${secs / 604800}w`;
+      if (secs % 86400 === 0) return `${secs / 86400}d`;
+      if (secs % 3600 === 0) return `${secs / 3600}h`;
+      return `${Math.round(secs / 60)}m`;
+    }
+    function fmtPoolRel(secs) {
+      if (secs == null || secs <= 0) return '0';
+      const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600),
+        m = Math.floor((secs % 3600) / 60);
+      if (d > 0) return `${d}d${h}h`;
+      if (h > 0) return `${h}h${m}m`;
+      if (m > 0) return `${m}m`;
+      return `${secs}s`;
+    }
+
     function poolMembersCell(members, status) {
       const stat = i => (status && status[i]) || { id: members[i], active: true };
       // 两态分类单点派生 (badge HTML 与 title 文本共用同一编码, 防两份漂移):
       // active / exhausted(闹钟). missing/disabled 成员不进状态机 — 徽章恒
       // active, 配置不可用性由 provider 列表自身的 decision/enabled 表达.
       const stateOf = st => (st.active ? 'active' : 'exhausted');
-      const firstActive = members.findIndex((_, i) => stat(i).active);
+      // v2 head 优先 (服务端按 policy 派生的候选序第一个 = 当前出口); 旧后端
+      // 无 head 字段时回退 v1 前端派生 (首个 active — 列表序解析的近似).
+      const headIdx = members.findIndex((_, i) => stat(i).head);
+      const firstActive = headIdx >= 0 ? headIdx
+        : members.findIndex((_, i) => stat(i).active);
+      // v2 遥测徽章: 冻结 ❄ / 遥测耗尽 ✕ / 窗口摘要 (瓶颈 ▣ 前置; 数据 =
+      // 服务端派生的 telemetry 字段, 前端不重算; 字段缺席 = pool 未启用遥测).
+      const telBadgesOf = st => {
+        const tel = st.telemetry;
+        if (!tel) return { html: '', text: '' };
+        let html = '', text = '';
+        if (tel.state === 'frozen') {
+          html += ` <span class="pm-dot pm-wait" title="${escapeHtml(t('prov.telFrozenTip'))}">❄</span>`;
+          text += ' [frozen]';
+        } else if (tel.state === 'blocked') {
+          html += ` <span class="pm-dot pm-wait" title="${escapeHtml(t('prov.telBlockedTip'))}">✕</span>`;
+          text += ' [blocked]';
+        } else if (tel.state === 'no_telemetry') {
+          text += ` [${t('prov.telNoneState')}]`;
+        }
+        const wins = (tel.windows || [])
+          .slice().sort((a, b) => (b.bottleneck ? 1 : 0) - (a.bottleneck ? 1 : 0));
+        for (const w of wins) {
+          const tip = t('prov.winTip', {
+            len: fmtPoolDur(w.len_secs), used: w.used, limit: w.limit,
+            pct: w.used_pct, rem: w.remaining, rel: fmtPoolRel(w.next_reset_in_secs),
+          });
+          const label = `${fmtPoolDur(w.len_secs)} ${w.used_pct}%·${fmtPoolRel(w.next_reset_in_secs)}`;
+          html += ` <span class="pm-win${w.bottleneck ? ' pm-bn' : ''}" title="${escapeHtml((w.bottleneck ? t('prov.winBottleneckTip') + ' — ' : '') + tip)}">${w.bottleneck ? '▣' : ''}${escapeHtml(label)}</span>`;
+          text += ` [${label}]`;
+        }
+        return { html, text };
+      };
       const renderMember = (m, i) => {
         const st = stat(i);
+        const tel = telBadgesOf(st);
         let dot, extra = '';
         if (stateOf(st) === 'active') {
           dot = `<span class="pm-dot pm-on" title="${escapeHtml(t('prov.activeTip'))}">●</span>`;
@@ -7494,7 +7562,7 @@
         }
         const cur = i === firstActive
           ? `<span class="pm-cur" title="${escapeHtml(t('prov.curTip'))}">▸</span>` : '';
-        return `${cur}${dot} ${escapeHtml(m)}${extra}`;
+        return `${cur}${dot} ${escapeHtml(m)}${extra}${tel.html}`;
       };
       const shown = members.length > POOL_SUMMARY_MAX
         ? [renderMember(members[0], 0), `<span class="meta">${escapeHtml(t('common.more', { n: members.length - POOL_SUMMARY_MAX }))}</span>`]
@@ -7502,7 +7570,7 @@
       const full = members.map((m, i) => {
         const st = stat(i);
         const s = stateOf(st);
-        return `${m} [${t(`prov.${s}State`)}${s === 'exhausted' ? ' ' + fmtResume(st.resume_in_secs) : ''}]`;
+        return `${m} [${t(`prov.${s}State`)}${s === 'exhausted' ? ' ' + fmtResume(st.resume_in_secs) : ''}]${telBadgesOf(st).text}`;
       }).join('; ');
       return `<td class="cell-long" title="${escapeHtml(full)}"><span class="cell-ellipsis"><code>${shown.join('; ')}</code></span></td>`;
     }
