@@ -750,6 +750,14 @@ async fn poll_due_members(
 /// kick 调度源合并: ① 遥测 (从窗口快照派生 — 每轮重算, min 语义幂等);
 /// ② 耗尽闹钟 (next_flush_time 精确, 恒有效). 冻结证据 (新鲜且零未来窗口)
 /// → 立即检查.
+///
+/// 锁纪律: `schedule_kick` 内部经 `with` 取 `inner.write()` — **严禁在
+/// `inner.read()` guard 域内调用** (parking_lot 同线程 read→write 重入 =
+/// 确定性死锁, 2026-11-07 生产事故: 任一 fresh 成员即触发, read guard
+/// 永久持有 → 转发路径同步锁全阻塞 → runtime 僵死). 读域只收集决策材料
+/// (成员 + min 未来 reset_ms), 显式 drop guard 后再逐个落锁调度. 两阶段
+/// 间的并发窗口 (他 pool worker 的 apply_poll 写入新遥测) 是设计容忍:
+/// kick 调度 min 语义幂等 + 每轮重算, 误判面收敛到 1-token 请求.
 fn schedule_kicks(
     pool_id: &str,
     cfg: &crate::provider::PoolProvider,
@@ -764,27 +772,35 @@ fn schedule_kicks(
             .schedule_kick(&member, resume + delay, resume);
     }
     let tel = &pools.telemetry;
-    let guard = tel.inner.read();
-    for member in &cfg.members {
-        let Some(m) = guard.get(member) else { continue };
-        let fresh = m.last_success.is_some_and(|t| fresh_enough(t, now));
-        if !fresh {
-            continue;
-        }
-        match m
-            .windows
+    // 读域只收集 (成员, min 未来 reset_ms; None = 冻结), 不触碰写路径.
+    let pending: Vec<(String, Option<i64>)> = {
+        let guard = tel.inner.read();
+        cfg.members
             .iter()
-            .filter(|w| w.next_reset_ms > now_ms)
-            .map(|w| w.next_reset_ms)
-            .min()
-        {
+            .filter_map(|member| {
+                let m = guard.get(member)?;
+                let fresh = m.last_success.is_some_and(|t| fresh_enough(t, now));
+                fresh.then(|| {
+                    let reset = m
+                        .windows
+                        .iter()
+                        .filter(|w| w.next_reset_ms > now_ms)
+                        .map(|w| w.next_reset_ms)
+                        .min();
+                    (member.clone(), reset)
+                })
+            })
+            .collect()
+    }; // read guard 在此释放
+    for (member, reset_ms) in pending {
+        match reset_ms {
             Some(reset_ms) => {
                 let from = from_unix_ms(reset_ms);
-                tel.schedule_kick(member, from + delay, from);
+                tel.schedule_kick(&member, from + delay, from);
             }
             // 冻结 (零窗口或全部重置时刻已过): 立即判定 (decide_kick 再查峰时/
             // head/自然流量, 误判面收敛到 1-token 请求).
-            None => tel.schedule_kick(member, now, now),
+            None => tel.schedule_kick(&member, now, now),
         }
     }
 }
@@ -1389,6 +1405,74 @@ mod tests {
         assert_eq!(
             decide_kick(&frozen_tel, now, from_reset, false, &never_peak),
             KickDecision::Fire
+        );
+    }
+
+    // ─── kick 调度 (read→write 重入死锁回归, 2026-11-07 生产事故) ────────
+
+    /// 死锁回归: `schedule_kicks` 曾在 `tel.inner.read()` guard 域内调
+    /// `schedule_kick` (内部 `with` → `inner.write()`) — parking_lot RwLock
+    /// 同线程持读锁期间请求写锁 = 确定性死锁 (write 等读计数归零, 而读计数
+    /// 含自己). 触发条件: 任一成员遥测 fresh 即必死 (生产时间线: 首轮 poll
+    /// 全失败侥幸逃过, 退避后第二轮 poll 成功即死锁, 进程僵死).
+    /// 判定: 独立线程调用 + `recv_timeout` — 超时未返回 = 死锁 = 失败;
+    /// 修复后毫秒级返回, 且 kick 语义不丢 (Some(reset) 未来排程 / None 冻结
+    /// 立即排程 / 无遥测不排程, 三态逐一断言).
+    #[test]
+    fn schedule_kicks_no_read_write_reentrant_deadlock() {
+        let tel = PoolTelemetry::new();
+        let base = now_ms();
+        // a: fresh + 未来窗口 → Some(reset_ms) 分支 (kick 排在 reset + delay).
+        put(&tel, "a", fresh(vec![hour_window(base + 3_600_000, 10.0)]));
+        // b: fresh + 重置时刻已过 (冻结形态) → None 分支 (kick 排在 now).
+        put(&tel, "b", fresh(vec![hour_window(base - 3_600_000, 10.0)]));
+        // c: 无遥测条目 → 跳过, 不排 kick.
+        let pools = crate::pool::PoolStates::new().with_telemetry(tel.clone());
+        let cfg = crate::provider::PoolProvider {
+            members: member_ids(&["a", "b", "c"]),
+            exhaust: Default::default(),
+            cooldown_secs: 60,
+            policy: Default::default(),
+            telemetry: Default::default(),
+            keep_alive: ka_cfg(PeakAvoidanceConfig::default()),
+        };
+        let t0 = SystemTime::now();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            schedule_kicks("pl", &cfg, &pools, t0);
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) => {}
+            Err(_) => panic!("schedule_kicks 5s 未返回 — read guard 域内 write 重入死锁"),
+        }
+        worker.join().unwrap();
+        // kick 语义未丢: a 的 kick 排在未来 (reset ≈ t0+1h + delay 30s),
+        // c 无遥测不排, b (冻结) kick_at = t0 立即到期且 from_reset = 调度时刻.
+        assert!(
+            tel.member_snapshot("a")
+                .kick_at
+                .is_some_and(|t| t > t0 + Duration::from_secs(3600)),
+            "a 的 kick 排在 reset + delay 之后"
+        );
+        // Some 分支的 from_reset = from_unix_ms(reset_ms) (非调度时刻) — 精确断言,
+        // 防回归时误传 now (缺口要到 decide_kick 的 SkipTraffic 判定才显形).
+        assert_eq!(
+            tel.member_snapshot("a").kick_from_reset,
+            Some(from_unix_ms(base + 3_600_000))
+        );
+        assert_eq!(
+            tel.member_snapshot("c").kick_at,
+            None,
+            "无遥测成员不排 kick"
+        );
+        let t1 = SystemTime::now();
+        let due = tel.take_due_kicks(t1);
+        assert_eq!(due.len(), 1, "只有冻结成员 b 立即到期");
+        assert_eq!(due[0].0, "b");
+        assert!(
+            due[0].1 >= t0 && due[0].1 <= t1,
+            "b 的 from_reset = 调度时刻 (None 分支时间参数)"
         );
     }
 
