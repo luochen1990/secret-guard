@@ -17,8 +17,9 @@ ignore = [
   # 不持有 RSA 私钥 (源码确认: 未使用 openidconnect::CoreRsaPrivateSigningKey).
   # Marvin Attack 攻击的是私钥持有者, 公钥验证侧不受影响.
   #
-  # 路径: openidconnect 4.0.1 (硬依赖 rsa ^0.9.2) → rsa 0.9.10.
-  # 升级路径全堵死: openidconnect 4.0.1 是最新稳定版, 无更高版本;
+  # 路径: openidconnect 4.1.0 (硬依赖 rsa ^0.9.2) → rsa 0.9.10.
+  # 升级路径全堵死: openidconnect 4.1.0 (2026-11-08 已升, RUSTSEC-2026-0387
+  # crypto-bigint 修复随 p256 0.14 链落地) 仍硬依赖 rsa ^0.9.2;
   # rsa 0.10.x (rc) 仍未修复; axum-oidc 等 wrapper 也走同一依赖链.
   #
   # 跟踪上游: https://github.com/RustCrypto/RSA/issues/19 (2019 至今未关)
